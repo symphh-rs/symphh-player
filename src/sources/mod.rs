@@ -96,21 +96,27 @@ pub fn lyrics(source: &SourceConfig, track: &Track, online: bool) -> Result<Opti
 
 /// English for a track's lyrics, asked for by the user. First an English
 /// version of the song's lyrics by name (LRCLIB), when one lines up with the
-/// original; otherwise a machine translation (MyMemory).
+/// original and really is English; otherwise a machine translation
+/// (MyMemory). `machine_only` skips the lookup by name.
 pub fn english(
     track: &Track,
     original: &[crate::library::LyricLine],
     language: &str,
+    machine_only: bool,
 ) -> Result<translate::Translation> {
     let texts: Vec<String> = original.iter().map(|l| l.text.clone()).collect();
     // A translation done before costs nothing; use it without looking further.
     if let Some(done) = translate::cached(&texts, language) {
         return Ok(done);
     }
-    let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
-    for version in lrclib::english_versions(&track.title, artist, track.secs) {
-        if let Some(lines) = crate::library::align(original, &crate::library::parse_lyrics(&version)) {
-            return Ok(translate::Translation { lines, from_lyrics: true, cut_short: false });
+    if !machine_only {
+        let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
+        for version in lrclib::english_versions(&track.title, artist, track.secs) {
+            let aligned = crate::library::align(original, &crate::library::parse_lyrics(&version));
+            // Some "English" entries are the same lyrics in Latin letters; skip those.
+            if let Some(lines) = aligned.filter(|lines| translate::is_real_english(&texts, lines)) {
+                return Ok(translate::Translation { lines, from_lyrics: true, cut_short: false });
+            }
         }
     }
     translate::translate(&texts, language)

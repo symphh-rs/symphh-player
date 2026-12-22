@@ -38,6 +38,32 @@ const ENGLISH: [&str; 60] = [
     "from", "time", "want", "got", "it's", "she", "he", "her", "say", "go", "see",
 ];
 
+/// English words that romanised Japanese, Korean or Chinese does not also
+/// spell (so not "no", "to", "me", "a" or "i").
+const CLEARLY_ENGLISH: [&str; 44] = [
+    "the", "and", "you", "of", "is", "that", "for", "your", "with", "this", "but", "don't", "i'm", "what", "when",
+    "was", "just", "like", "love", "know", "never", "now", "out", "they", "have", "not", "will", "there", "from",
+    "time", "want", "it's", "my", "we", "be", "all", "can", "up", "down", "her", "say", "see", "in", "on",
+];
+
+/// Whether `candidate` reads as English where the original is not Latin
+/// script. A romanised version of the lyrics (the same words in Latin
+/// letters) fails this: its lines have no English words in them.
+pub fn is_real_english(original: &[String], candidate: &[Option<String>]) -> bool {
+    let foreign = |line: &str| line.chars().any(|c| c.is_alphabetic() && c as u32 >= 0x250);
+    let (mut checked, mut english) = (0, 0);
+    for (line, translated) in original.iter().zip(candidate) {
+        let (true, Some(translated)) = (foreign(line), translated) else { continue };
+        checked += 1;
+        let has_english = translated
+            .split(|c: char| !(c.is_alphabetic() || c == '\''))
+            .any(|w| CLEARLY_ENGLISH.contains(&w.to_lowercase().as_str()));
+        english += has_english as usize;
+    }
+    // Latin-script originals can't be told apart this way; trust those.
+    checked == 0 || english * 2 >= checked
+}
+
 /// The source language to translate from, or `None` when the lyrics are
 /// already English (or empty). `japanese` is from `romanize::looks_japanese`.
 pub fn source_language(lines: &[String], japanese: bool) -> Option<&'static str> {
@@ -222,6 +248,29 @@ mod tests {
         assert_eq!(lang(&["Я тебя люблю, моя дорогая"], false), Some("autodetect"));
         assert_eq!(lang(&["Quiero bailar contigo esta noche", "Bajo la luna llena del verano"], false), Some("autodetect"));
         assert_eq!(lang(&["Je ne regrette rien, ni le bien ni le mal"], false), Some("autodetect"));
+    }
+
+    #[test]
+    fn a_romanised_version_is_not_english() {
+        let original: Vec<String> =
+            ["Back streets, walking on the edge", "ただただ荒れていく時代に", "過去の輝きに価値はない", "心の形を作る"]
+                .map(String::from)
+                .to_vec();
+        let some = |lines: [&str; 4]| lines.map(|l| Some(l.to_string())).to_vec();
+        let romaji = some([
+            "Back streets, walking on the edge",
+            "Tadatada arete iku jidai ni",
+            "Kako no kagayaki ni kachi wanai",
+            "Kokoro no katachi o tsukuru",
+        ]);
+        assert!(!is_real_english(&original, &romaji));
+        let english = some([
+            "Back streets, walking on the edge",
+            "In an age that just keeps falling apart",
+            "There is no worth in the glory of the past",
+            "Shaping the form of my heart",
+        ]);
+        assert!(is_real_english(&original, &english));
     }
 
     #[test]

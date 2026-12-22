@@ -975,9 +975,13 @@ impl Shell {
 
     /// The Translate button: fetch English for the loaded lyrics, or hide
     /// and show it again once it is there.
-    fn toggle_translation(&mut self, cx: &mut Context<Self>) {
+    /// `machine` discards English lyrics found by name and machine-translates instead.
+    fn toggle_translation(&mut self, machine: bool, cx: &mut Context<Self>) {
         if self.translation == TranslationState::Working {
             return;
+        }
+        if machine {
+            self.lyric_translations.clear();
         }
         if !self.lyric_translations.is_empty() {
             self.show_translation = !self.show_translation;
@@ -995,7 +999,7 @@ impl Shell {
         cx.notify();
         let lines = lines.clone();
         let generation = self.generation;
-        let task = cx.background_executor().spawn(async move { sources::english(&track, &lines, language) });
+        let task = cx.background_executor().spawn(async move { sources::english(&track, &lines, language, machine) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -2560,12 +2564,27 @@ impl Shell {
                         (false, false, true) => "Hide English",
                         (false, false, false) => "Show English",
                     };
-                    Button::new("translate-lyrics")
-                        .outline()
-                        .rounded(ButtonRounded::Size(px(20.)))
-                        .label(label)
-                        .disabled(working)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_translation(cx)))
+                    // English found by name can be wrong for the song (a different
+                    // version, or not really English): offer a machine translation instead.
+                    let found_by_name = self.translation == TranslationState::DoneFromLyrics;
+                    h_flex()
+                        .flex_none()
+                        .gap_2()
+                        .children(found_by_name.then(|| {
+                            Button::new("machine-translate")
+                                .ghost()
+                                .rounded(ButtonRounded::Size(px(20.)))
+                                .label("Machine-translate instead")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_translation(true, cx)))
+                        }))
+                        .child(
+                            Button::new("translate-lyrics")
+                                .outline()
+                                .rounded(ButtonRounded::Size(px(20.)))
+                                .label(label)
+                                .disabled(working)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_translation(false, cx))),
+                        )
                         .into_any_element()
                 });
                 Some(panel_frame("Lyrics", detail.to_string(), translate, p).child(body))
