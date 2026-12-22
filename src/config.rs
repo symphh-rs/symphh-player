@@ -194,6 +194,9 @@ pub struct Settings {
     pub auto_fetch: bool,
     /// Look for a newer release when symphh starts, and download it.
     pub auto_update: bool,
+    /// Keep songs from servers on disk after playing them. Off: they are held
+    /// in memory only while they play.
+    pub song_cache: bool,
     /// How much disk the cache of songs from servers may use, in megabytes.
     pub song_cache_mb: u32,
     pub visualizer: Visualizer,
@@ -231,6 +234,7 @@ impl Default for Settings {
             player_panel: PlayerPanel::Queue,
             auto_fetch: true,
             auto_update: true,
+            song_cache: false,
             song_cache_mb: 1024,
             visualizer: Visualizer::Bars,
             visual_info: true,

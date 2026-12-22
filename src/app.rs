@@ -522,7 +522,9 @@ pub struct Shell {
     next_up: Option<usize>,
     /// The next track's audio, downloaded ahead of time (remote tracks only).
     /// The next track's audio, already in the song cache.
-    preloaded: Option<(TrackKey, PathBuf)>,
+    preloaded: Option<(TrackKey, sources::Song)>,
+    /// How much memory the playing track's audio takes; 0 when it plays from a file.
+    playing_bytes: usize,
     /// The song-cache file the playing track is read from, so it isn't removed.
     playing_file: Option<PathBuf>,
     song_cache_slider: Entity<SliderState>,
@@ -725,6 +727,7 @@ impl Shell {
             next_up: None,
             preloaded: None,
             playing_file: None,
+            playing_bytes: 0,
             song_cache_slider,
             preloading: None,
             gapless_queued: false,
@@ -1587,7 +1590,37 @@ impl Shell {
 
     /// Song-cache files that must not be removed: the one playing and the one lined up.
     fn songs_in_use(&self) -> Vec<PathBuf> {
-        self.playing_file.iter().chain(self.preloaded.iter().map(|(_, file)| file)).cloned().collect()
+        let lined_up = self.preloaded.iter().filter_map(|(_, song)| match song {
+            sources::Song::File(file) => Some(file),
+            sources::Song::Memory(_) => None,
+        });
+        self.playing_file.iter().chain(lined_up).cloned().collect()
+    }
+
+    /// The song cache's size limit, or `None` when songs are kept in memory.
+    fn song_cache_limit(&self) -> Option<u32> {
+        self.settings.song_cache.then_some(self.settings.song_cache_mb)
+    }
+
+    /// Decode fetched audio, and note what the playing track now holds on to.
+    fn open_song(&mut self, song: sources::Song) -> anyhow::Result<Audio> {
+        match song {
+            sources::Song::File(file) => {
+                let audio = Audio::from_file(&file);
+                if audio.is_err() {
+                    // Not audio (an error page, a cut-off download): don't keep it.
+                    let _ = std::fs::remove_file(&file);
+                }
+                self.playing_file = Some(file);
+                self.playing_bytes = 0;
+                audio
+            }
+            sources::Song::Memory(bytes) => {
+                self.playing_file = None;
+                self.playing_bytes = bytes.len();
+                Audio::from_bytes(bytes)
+            }
+        }
     }
 
     /// Whether a queued track can start instantly: a local file, or a remote
@@ -1609,13 +1642,11 @@ impl Shell {
             Locator::File(path) => Some(Audio::from_file(path)),
             _ => {
                 let key = track.key();
-                let (have, file) = self.preloaded.take()?;
+                let (have, song) = self.preloaded.take()?;
                 if have == key {
-                    let audio = Audio::from_file(&file);
-                    self.playing_file = Some(file);
-                    Some(audio)
+                    Some(self.open_song(song))
                 } else {
-                    self.preloaded = Some((have, file));
+                    self.preloaded = Some((have, song));
                     None
                 }
             }
@@ -1661,10 +1692,9 @@ impl Shell {
         };
         self.loading = true;
         let generation = self.generation;
-        let (limit, keep) = (self.settings.song_cache_mb, self.songs_in_use());
-        let task = cx
-            .background_executor()
-            .spawn(async move { sources::song_file(&source, &track.locator, limit, &keep) });
+        let (limit, keep) = (self.song_cache_limit(), self.songs_in_use());
+        let task =
+            cx.background_executor().spawn(async move { sources::song(&source, &track.locator, limit, &keep) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1673,15 +1703,7 @@ impl Shell {
                     return;
                 }
                 this.loading = false;
-                let audio = result.and_then(|file| {
-                    let audio = Audio::from_file(&file);
-                    if audio.is_err() {
-                        // Not audio (an error page, a cut-off download): don't keep it.
-                        let _ = std::fs::remove_file(&file);
-                    }
-                    this.playing_file = Some(file);
-                    audio
-                });
+                let audio = result.and_then(|song| this.open_song(song));
                 this.launch(audio, 0., cx);
                 cx.notify();
             })
@@ -1756,18 +1778,28 @@ impl Shell {
             return;
         }
         let Some(source) = self.source(&track.source_id).cloned() else { return };
+        let (limit, keep) = (self.song_cache_limit(), self.songs_in_use());
+        // Held in memory, the next track waits beside the playing one. When
+        // the two would not fit the budget, it is fetched when its turn comes.
+        if limit.is_none() {
+            let expected = track.bitrate.unwrap_or(0) as usize * 125 * track.secs as usize;
+            if self.playing_bytes + expected > sources::SONG_MEMORY_BUDGET {
+                return;
+            }
+        }
         self.preloading = Some(key.clone());
-        let (limit, keep) = (self.settings.song_cache_mb, self.songs_in_use());
-        let task = cx
-            .background_executor()
-            .spawn(async move { sources::song_file(&source, &track.locator, limit, &keep) });
+        let task =
+            cx.background_executor().spawn(async move { sources::song(&source, &track.locator, limit, &keep) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, _| {
                 if this.preloading.as_ref() == Some(&key) {
                     this.preloading = None;
                     match result {
-                        Ok(file) => this.preloaded = Some((key, file)),
+                        // The size was a guess from the bitrate; check the real one.
+                        Ok(sources::Song::Memory(bytes))
+                            if this.playing_bytes + bytes.len() > sources::SONG_MEMORY_BUDGET => {}
+                        Ok(song) => this.preloaded = Some((key, song)),
                         Err(err) => log::warn!("preloading the next track: {err:#}"),
                     }
                 }
@@ -4565,13 +4597,28 @@ impl Shell {
                         p,
                     ))
                     .child(setting_row(
-                        "Song cache",
-                        "Songs from your servers are kept on this computer, so they start at once and \
-                         play again without downloading. When it is full, the ones played longest ago \
-                         are removed.",
+                        "Keep played songs on disk",
+                        "Off: a song from a server is held in memory while it plays, with the next one \
+                         beside it when both fit in 256 MB, and is gone afterwards. On: songs are saved \
+                         to a cache on this computer, use almost no memory, and play again without \
+                         downloading.",
+                        Switch::new("song-cache")
+                            .checked(self.settings.song_cache)
+                            .accessibility_label("Keep played songs on disk")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.settings.song_cache = *on;
+                                this.save_settings();
+                                cx.notify();
+                            })),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Song cache size",
+                        "When the cache is full, the songs played longest ago are removed.",
                         h_flex()
                             .gap_3()
                             .items_center()
+                            .when(!self.settings.song_cache, |d| d.opacity(0.5))
                             .child(
                                 v_flex()
                                     .w(px(120.))

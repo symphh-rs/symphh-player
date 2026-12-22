@@ -1,6 +1,6 @@
-<img src="assets/symphh.svg" alt="" width="96" align="right">
+<p align="center"><img src="assets/symphh.svg" alt="" width="112"></p>
 
-# sympHH
+<h1 align="center">sympHH</h1>
 
 A Material-style desktop music player that plays from several sources at once:
 folders on your computer, Navidrome and other Subsonic servers, and Jellyfin.

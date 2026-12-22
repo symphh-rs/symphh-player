@@ -294,13 +294,36 @@ fn song_cache_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// A remote track's audio, ready to play.
+pub enum Song {
+    /// In the song cache on disk.
+    File(PathBuf),
+    /// Downloaded and held in memory for as long as it plays.
+    Memory(Vec<u8>),
+}
+
+/// The most audio held in memory at once when the song cache is off: the
+/// playing track always, and the next one only while both fit. A long
+/// high-resolution FLAC is 100 to 150 MB, so two ordinary tracks fit with
+/// room to spare, and two very large ones don't pile up.
+pub const SONG_MEMORY_BUDGET: usize = 256 * 1024 * 1024;
+
+/// Fetch a remote track's audio: into the song cache when `cache_mb` gives
+/// its size, otherwise into memory.
+pub fn song(source: &SourceConfig, locator: &Locator, cache_mb: Option<u32>, keep: &[PathBuf]) -> Result<Song> {
+    match cache_mb {
+        Some(limit) => song_file(source, locator, limit, keep).map(Song::File),
+        None => download(source, locator).map(Song::Memory),
+    }
+}
+
 /// A remote track's audio as a file on this computer, downloading it first
 /// if it is not in the song cache. Playing from the file keeps a whole
 /// track's audio out of memory, and a track played again needs no download.
 ///
 /// The cache is kept under `limit_mb` by removing the songs played longest
 /// ago; `keep` names files that must stay (the ones playing or about to).
-pub fn song_file(
+fn song_file(
     source: &SourceConfig,
     locator: &Locator,
     limit_mb: u32,
