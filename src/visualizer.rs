@@ -82,6 +82,8 @@ pub struct Analyzer {
     /// Automatic gain, and whether it is still in its quick first ramp.
     sensitivity: f32,
     settling: bool,
+    /// Less smoothing and a faster fall, for styles that should snap to the beat.
+    quick: bool,
 }
 
 impl Analyzer {
@@ -96,7 +98,13 @@ impl Analyzer {
             memory: vec![0.; bars],
             sensitivity: 1.,
             settling: true,
+            quick: false,
         }
+    }
+
+    /// Switch between the calm response and the quick one.
+    pub fn set_quick(&mut self, quick: bool) {
+        self.quick = quick;
     }
 
     pub fn levels(&self) -> &[f32] {
@@ -165,15 +173,17 @@ impl Analyzer {
         // Everything is tuned for about 66 frames a second; scale for the real rate.
         let frames = (1. / seconds.clamp(1. / 240., 1. / 10.)) / 66.;
         let per_frame = 1. / frames;
-        let gravity = per_frame.powf(2.5) * 2. / NOISE_REDUCTION;
-        let carry = NOISE_REDUCTION / per_frame.powf(0.1);
+        // Quick keeps much less of the previous frames and drops sooner.
+        let (calm, drop) = if self.quick { (0.5, 0.05) } else { (NOISE_REDUCTION, 0.028) };
+        let gravity = per_frame.powf(2.5) * 2. / calm;
+        let carry = calm / per_frame.powf(0.1);
         let mut overshoot = false;
         for n in 0..raw.len() {
             let mut value = raw[n];
             // Falling: follow a curve that speeds up, like something dropped.
             if value < self.before[n] {
                 value = (self.peak[n] * (1. - self.fall[n] * self.fall[n] * gravity)).max(0.);
-                self.fall[n] += 0.028;
+                self.fall[n] += drop;
             } else {
                 self.peak[n] = value;
                 self.fall[n] = 0.;
@@ -447,5 +457,20 @@ mod tests {
         assert!(a.iter().any(|v| v.abs() > 0.5), "the wave should be clearly visible");
         let apart = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0., f32::max);
         assert!(apart < 0.08, "shapes differ by {apart}");
+    }
+
+    #[test]
+    fn quick_response_falls_faster() {
+        let after = |quick: bool| {
+            let mut analyzer = Analyzer::new(24);
+            analyzer.set_quick(quick);
+            settle(&mut analyzer, &long_tone(1000., 0.5), 600);
+            let top = analyzer.levels().iter().cloned().fold(0., f32::max);
+            for _ in 0..6 {
+                analyzer.step(&[], 0, 1. / 60.);
+            }
+            analyzer.levels().iter().cloned().fold(0., f32::max) / top
+        };
+        assert!(after(true) < after(false) * 0.8, "quick {} calm {}", after(true), after(false));
     }
 }

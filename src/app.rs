@@ -5456,6 +5456,8 @@ impl Render for Shell {
             let now = std::time::Instant::now();
             let seconds = now.duration_since(self.visual_frame).as_secs_f32();
             self.visual_frame = now;
+            // The circular styles read as slow with the smoothing that suits bars.
+            self.analyzer.set_quick(matches!(self.settings.visualizer, Visualizer::Ring | Visualizer::RingBands));
             self.analyzer.step(&samples, rate, seconds);
             self.levels = self.analyzer.levels().to_vec();
             if self.settings.visualizer == Visualizer::Wave {
