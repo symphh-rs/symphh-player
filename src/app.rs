@@ -421,6 +421,8 @@ pub struct Shell {
     lyric_origin: Option<(sources::LyricsOrigin, bool)>,
     /// Which of the player page's volume and speed pills the pointer is over.
     open_pill: Option<&'static str>,
+    /// Where the open pill is on screen.
+    pill_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Clock for the seek bar's wave animation.
     started_at: std::time::Instant,
     /// Where the now-playing page's seek bar was last painted.
@@ -629,6 +631,7 @@ impl Shell {
             muted: None,
             lyric_origin: None,
             open_pill: None,
+            pill_bounds: Rc::new(Cell::new(Bounds::default())),
             started_at: std::time::Instant::now(),
             page_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             bar_seek_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -2938,14 +2941,29 @@ impl Shell {
         let pill = |id: &'static str| {
             h_flex()
                 .id(id)
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
+                // Opened by the pointer arriving; closed by the window's own
+                // mouse-move handler once the pointer is outside with no button
+                // held, so pressing or dragging the slider never closes it.
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    if this.open_pill != Some(id) {
                         this.open_pill = Some(id);
-                    } else if this.open_pill == Some(id) {
-                        this.open_pill = None;
+                        cx.notify();
                     }
-                    cx.notify();
                 }))
+                .relative()
+                .child({
+                    let bounds = self.pill_bounds.clone();
+                    canvas(
+                        move |area, _, _| {
+                            if open == Some(id) {
+                                bounds.set(area);
+                            }
+                        },
+                        |_, _, _, _| (),
+                    )
+                    .absolute()
+                    .inset_0()
+                })
                 .h(px(40.))
                 .px_1()
                 .gap_1()
@@ -5516,6 +5534,18 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
                 this.seek_by(-(this.settings.playback.seek_step as f32), cx)
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                // Close the player page's volume or speed pill once the pointer
+                // has left it. Its bounds are known a frame after it opens.
+                let area = this.pill_bounds.get();
+                let known = area.size.width > px(140.);
+                if this.open_pill.is_some() && event.pressed_button.is_none() && known && !area.contains(&event.position)
+                {
+                    this.open_pill = None;
+                    this.pill_bounds.set(Bounds::default());
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &VolumeUp, window, cx| this.change_volume(0.05, window, cx)))
             .on_action(cx.listener(|this, _: &VolumeDown, window, cx| this.change_volume(-0.05, window, cx)))

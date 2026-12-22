@@ -226,6 +226,17 @@ pub fn set_source(source: u32, style: ColorStyle, choice: ThemeChoice, window: O
         };
         let theme = ThemeBuilder::with_source(Rgb::from_u32(source)).variant(variant).build();
         let (light, mut dark) = (theme.schemes.light, theme.schemes.dark);
+        if style == ColorStyle::Faithful {
+            // Material lightens a dark theme's accent to a pastel, which turns
+            // a cover's red into salmon. Faithful keeps the colour itself:
+            // same hue, as strong as it comes, light enough to read on dark.
+            use material_colors::hct::Hct;
+            let from = Hct::new(Rgb::from_u32(source));
+            if from.get_chroma() >= 40. {
+                dark.primary = Hct::from(from.get_hue(), from.get_chroma().max(80.), 58.).into();
+                dark.on_primary = Hct::from(from.get_hue(), 30., 6.).into();
+            }
+        }
         if black {
             // True black behind everything; raised surfaces stay barely lifted.
             dark.surface = Rgb::new(0, 0, 0);
@@ -274,19 +285,41 @@ pub fn apply_mode(choice: ThemeChoice, window: Option<&Window>, cx: &mut App) {
     Theme::change(mode, None, cx);
 }
 
-/// The dominant colour of an image file, as 0xRRGGBB. Blocking.
+/// The colour of an image file to build a theme from, as 0xRRGGBB. Blocking.
 pub fn source_from_image(path: &Path) -> Option<u32> {
     let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let pixels: Vec<Rgb> = image
-        .resize(96, 96, image::imageops::FilterType::Nearest)
+        .resize(128, 128, image::imageops::FilterType::Nearest)
         .into_rgb8()
         .pixels()
         .map(|p| Rgb::new(p.0[0], p.0[1], p.0[2]))
         .collect();
+    source_from_pixels(&pixels).map(hex)
+}
+
+/// The usual pick is the colour that fills much of the picture. A cover
+/// that is mostly black, white or grey has no such colour, though its small
+/// accent (red lettering on black, say) is what gives it its look. So when
+/// the usual pick comes out grey, the vivid pixels alone decide.
+fn source_from_pixels(pixels: &[Rgb]) -> Option<Rgb> {
+    use material_colors::hct::Hct;
     if pixels.is_empty() {
         return None;
     }
-    Some(hex(material_colors::image::extract_color(&pixels)))
+    let usual = material_colors::image::extract_color(pixels);
+    let is_vivid = |c: &Rgb| {
+        let hct = Hct::new(*c);
+        hct.get_chroma() >= 36. && (12.0..=92.).contains(&hct.get_tone())
+    };
+    if Hct::new(usual).get_chroma() >= 20. {
+        return Some(usual);
+    }
+    let vivid: Vec<Rgb> = pixels.iter().filter(|c| is_vivid(c)).copied().collect();
+    // A handful of stray pixels is noise, not an accent.
+    if vivid.len() * 400 < pixels.len() {
+        return Some(usual);
+    }
+    Some(material_colors::image::extract_color(&vivid))
 }
 
 /// Placeholder album art: a tonal gradient from a hue (0.0..1.0).
@@ -300,4 +333,39 @@ pub fn art(hue: f32, size: Pixels, radius: Pixels) -> Div {
             linear_color_stop(hsla(hue, 0.45, 0.52, 1.), 0.),
             linear_color_stop(hsla((hue + 0.08) % 1., 0.50, 0.30, 1.), 1.),
         ))
+}
+
+#[cfg(test)]
+mod source_tests {
+    // Not `super::*`: that brings in GPUI's own `test` attribute.
+    use super::{Rgb, source_from_pixels};
+    use material_colors::hct::Hct;
+
+    #[test]
+    fn a_small_vivid_accent_colours_a_grey_cover() {
+        // Black with 2% red lettering.
+        let mut pixels = vec![Rgb::new(8, 8, 8); 4900];
+        pixels.extend(vec![Rgb::new(225, 20, 30); 100]);
+        let hct = Hct::new(source_from_pixels(&pixels).unwrap());
+        assert!(hct.get_chroma() > 40., "chroma {}", hct.get_chroma());
+        assert!(hct.get_hue() < 40. || hct.get_hue() > 340., "hue {}", hct.get_hue());
+    }
+
+    #[test]
+    fn a_colourful_cover_keeps_its_main_colour() {
+        // Mostly blue with a little red: blue stays.
+        let mut pixels = vec![Rgb::new(30, 90, 200); 4900];
+        pixels.extend(vec![Rgb::new(225, 20, 30); 100]);
+        let hue = Hct::new(source_from_pixels(&pixels).unwrap()).get_hue();
+        assert!((230.0..300.).contains(&hue), "hue {hue}");
+    }
+
+    #[test]
+    fn a_few_stray_pixels_are_not_an_accent() {
+        let mut pixels = vec![Rgb::new(120, 120, 120); 5000];
+        pixels.extend(vec![Rgb::new(225, 20, 30); 3]);
+        // Whatever a plain grey cover gets, three red pixels don't make it red.
+        let hue = Hct::new(source_from_pixels(&pixels).unwrap()).get_hue();
+        assert!((40.0..340.).contains(&hue), "hue {hue}");
+    }
 }
