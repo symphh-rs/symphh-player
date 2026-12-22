@@ -50,13 +50,17 @@ pub fn source_language(lines: &[String], japanese: bool) -> Option<&'static str>
     let hangul = count(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
     let han = count(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
     let kana = count(|c| ('\u{3041}'..='\u{30FA}').contains(&c));
-    if hangul * 4 > letters {
+    // Songs often mix English lines in, so a modest share of Chinese,
+    // Japanese or Korean (a tenth of the letters, or a couple of lines' worth)
+    // is enough to count.
+    let enough = |n: usize| n >= 12 || n * 10 > letters;
+    if enough(hangul) && hangul >= kana + han {
         return Some("ko");
     }
-    if japanese && (kana + han) * 4 > letters {
+    if japanese && enough(kana + han) {
         return Some("ja");
     }
-    if han * 4 > letters {
+    if enough(han) {
         return Some("zh-CN");
     }
     // Any other script that is not Latin (Cyrillic, Arabic, Thai, ...).
@@ -146,6 +150,11 @@ pub fn translate(lines: &[String], from: &str) -> Result<Translation> {
         if cut_short || text.len() > MAX_BYTES {
             continue;
         }
+        // In a Chinese, Japanese or Korean song, lines written entirely in
+        // Latin letters are already English: don't spend the allowance on them.
+        if matches!(from, "ja" | "ko" | "zh-CN") && !text.chars().any(|c| c.is_alphabetic() && c as u32 >= 0x2E80) {
+            continue;
+        }
         let url = format!(
             "https://api.mymemory.translated.net/get?q={}&langpair={}%7Cen",
             encode(text),
@@ -198,6 +207,18 @@ mod tests {
         assert_eq!(lang(&["君の名は", "東京へ行った"], true), Some("ja"));
         assert_eq!(lang(&["사랑해 정말로", "별이 빛나는 밤"], false), Some("ko"));
         assert_eq!(lang(&["月亮代表我的心"], false), Some("zh-CN"));
+        // Mostly English with some Japanese lines still counts as Japanese.
+        let mixed = [
+            "Coming down, could you fill your satisfaction?",
+            "You're a MOB. Can't you feel your own frustration?",
+            "You're a MOB. What do you want to be?",
+            "今、氾濫していく感情を身にまとって break it down",
+            "Cryin' my life, cryin' my psyche",
+            "The MOB is alive. The MOB is high",
+        ];
+        assert_eq!(lang(&mixed, true), Some("ja"));
+        // One stray character does not.
+        assert_eq!(lang(&["I love you so much tonight", "and you know that it is true ♪ 愛"], true), None);
         assert_eq!(lang(&["Я тебя люблю, моя дорогая"], false), Some("autodetect"));
         assert_eq!(lang(&["Quiero bailar contigo esta noche", "Bajo la luna llena del verano"], false), Some("autodetect"));
         assert_eq!(lang(&["Je ne regrette rien, ni le bien ni le mal"], false), Some("autodetect"));
