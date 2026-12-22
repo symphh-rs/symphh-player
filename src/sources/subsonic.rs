@@ -264,6 +264,17 @@ struct Song {
     bit_rate: Option<u32>,
     /// File extension, such as "flac".
     suffix: Option<String>,
+    /// Bits per sample and samples per second (OpenSubsonic servers).
+    bit_depth: Option<u8>,
+    sampling_rate: Option<u32>,
+    replay_gain: Option<ReplayGain>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayGain {
+    track_gain: Option<f32>,
+    album_gain: Option<f32>,
 }
 
 impl Song {
@@ -291,6 +302,10 @@ impl Song {
             cover_id: self.cover_art,
             bitrate: self.bit_rate.filter(|b| *b > 0),
             format: self.suffix.map(|s| s.to_uppercase()).filter(|s| !s.is_empty()),
+            bit_depth: self.bit_depth.filter(|b| *b > 0),
+            sample_rate: self.sampling_rate.filter(|r| *r > 0),
+            gain_track: self.replay_gain.as_ref().and_then(|g| g.track_gain),
+            gain_album: self.replay_gain.as_ref().and_then(|g| g.album_gain),
         }
     }
 }
@@ -336,7 +351,8 @@ mod tests {
         let json = r#"{"subsonic-response":{"status":"ok","version":"1.16.1","searchResult3":{"song":[
             {"id":"42","title":"Song","artist":"Art","album":"Alb","track":3,"discNumber":2,
              "duration":215,"created":"2024-03-01T12:00:00.000Z","coverArt":"al-7","isDir":false,
-             "bitRate":1411,"suffix":"flac"},
+             "bitRate":1411,"suffix":"flac","bitDepth":16,"samplingRate":44100,
+             "replayGain":{"trackGain":-7.2,"albumGain":-6.1,"trackPeak":0.98}},
             {"id":"43","title":""}
         ]}}}"#;
         let songs = parse_response(json).unwrap().search_result3.unwrap().song;
@@ -350,6 +366,8 @@ mod tests {
         assert_eq!(t.added, 1709294400);
         assert_eq!(t.cover_id.as_deref(), Some("al-7"));
         assert_eq!((t.bitrate, t.format.as_deref()), (Some(1411), Some("FLAC")));
+        assert_eq!(t.quality(None).as_deref(), Some("FLAC / 16 bit / 1411 kbps / 44.1 kHz"));
+        assert_eq!((t.gain_track, t.gain_album), (Some(-7.2), Some(-6.1)));
         let bare = it.next().unwrap().into_track("src");
         assert_eq!((bare.title.as_str(), bare.artist.as_str()), ("Untitled", "Unknown artist"));
     }

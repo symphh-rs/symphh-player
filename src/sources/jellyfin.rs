@@ -200,6 +200,8 @@ struct Item {
     image_tags: std::collections::HashMap<String, String>,
     #[serde(default)]
     media_sources: Vec<MediaSource>,
+    /// The server's loudness correction for this track, in decibels.
+    normalization_gain: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +211,18 @@ struct MediaSource {
     bitrate: Option<u64>,
     /// File type, such as "flac".
     container: Option<String>,
+    #[serde(default)]
+    media_streams: Vec<MediaStream>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct MediaStream {
+    /// "Audio" for the stream we care about.
+    #[serde(rename = "Type")]
+    kind: Option<String>,
+    bit_depth: Option<u8>,
+    sample_rate: Option<u32>,
 }
 
 impl Item {
@@ -224,6 +238,7 @@ impl Item {
             _ => None,
         };
         let source = self.media_sources.first();
+        let audio = source.and_then(|s| s.media_streams.iter().find(|m| m.kind.as_deref() == Some("Audio")));
         let cover = cover_id
             .as_ref()
             .and_then(|id| super::cover_path(&format!("jellyfin\n{source_id}\n{id}")).ok());
@@ -243,6 +258,10 @@ impl Item {
             cover_id,
             bitrate: source.and_then(|s| s.bitrate).map(|b| (b / 1000) as u32).filter(|b| *b > 0),
             format: source.and_then(|s| s.container.clone()).map(|c| c.to_uppercase()).filter(|c| !c.is_empty()),
+            bit_depth: audio.and_then(|a| a.bit_depth).filter(|b| *b > 0),
+            sample_rate: audio.and_then(|a| a.sample_rate).filter(|r| *r > 0),
+            gain_track: self.normalization_gain,
+            gain_album: None,
         }
     }
 }
@@ -278,7 +297,8 @@ mod tests {
             {"Id":"i1","Name":"Song","Album":"Alb","AlbumId":"a1","AlbumArtist":"AA","Artists":["One","Two"],
              "IndexNumber":4,"ParentIndexNumber":2,"RunTimeTicks":2150000000,
              "DateCreated":"2024-03-01T12:00:00.0000000Z","AlbumPrimaryImageTag":"x","ImageTags":{},
-             "MediaSources":[{"Bitrate":320000,"Container":"mp3"}]},
+             "MediaSources":[{"Bitrate":900000,"Container":"flac","MediaStreams":[
+                {"Type":"EmbeddedImage"},{"Type":"Audio","BitDepth":24,"SampleRate":96000}]}]},
             {"Id":"i2","Name":"Solo","ImageTags":{"Primary":"y"}},
             {"Id":"i3"}
         ],"TotalRecordCount":3}"#;
@@ -288,7 +308,7 @@ mod tests {
         assert_eq!((t.title.as_str(), t.artist.as_str(), t.album_artist.as_str()), ("Song", "One, Two", "AA"));
         assert_eq!((t.disc, t.number, t.secs, t.added), (2, 4, 215, 1709294400));
         assert_eq!(t.cover_id.as_deref(), Some("a1"));
-        assert_eq!((t.bitrate, t.format.as_deref()), (Some(320), Some("MP3")));
+        assert_eq!(t.quality(None).as_deref(), Some("FLAC / 24 bit / 900 kbps / 96 kHz"));
         let solo = items.next().unwrap().into_track("src");
         assert_eq!(solo.cover_id.as_deref(), Some("i2"));
         assert_eq!(solo.album_artist, "Unknown artist");

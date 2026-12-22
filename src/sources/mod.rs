@@ -73,11 +73,46 @@ pub fn download(source: &SourceConfig, locator: &Locator) -> Result<Vec<u8>> {
     }
 }
 
+/// Where a track's fetched lyrics are kept on disk.
+fn lyrics_cache(track: &Track) -> Result<PathBuf> {
+    let dir = crate::config::cache_dir()?.join("lyrics");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let key = format!("{}\n{:?}", track.source_id, track.locator);
+    Ok(dir.join(format!("{:x}.lrc", md5::compute(key))))
+}
+
+/// How long a "this track has no lyrics" answer is trusted before asking again.
+const NO_LYRICS_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
 /// Lyrics for a track as text (LRC when timed), or `None` if there are none.
 /// The track's own source is asked first; with `online`, LRCLIB is the fallback.
+///
+/// Lyrics fetched from a server or online are saved on this computer and
+/// read from there afterwards. Local files are read directly each time, so
+/// edits to a `.lrc` file show up at once.
 pub fn lyrics(source: &SourceConfig, track: &Track, online: bool) -> Result<Option<String>> {
-    let own = match (&source.kind, &track.locator) {
-        (SourceKind::Local { .. }, Locator::File(path)) => local::lyrics(path),
+    if let (SourceKind::Local { .. }, Locator::File(path)) = (&source.kind, &track.locator) {
+        if let Some(text) = local::lyrics(path) {
+            return Ok(Some(text));
+        }
+    }
+    let cache = lyrics_cache(track).ok();
+    if let Some(text) = cache.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
+        if !text.trim().is_empty() {
+            return Ok(Some(text));
+        }
+    }
+    // A recent "nothing found" is not asked again for a while.
+    let none_marker = cache.as_ref().map(|path| path.with_extension("none"));
+    let recently_none = none_marker
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok())
+        .is_some_and(|age| age < NO_LYRICS_FOR);
+    if recently_none {
+        return Ok(None);
+    }
+
+    let mut found = match (&source.kind, &track.locator) {
         (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
             subsonic::Client::for_source(&source.id, url, username)?.lyrics(id)?
         }
@@ -86,12 +121,25 @@ pub fn lyrics(source: &SourceConfig, track: &Track, online: bool) -> Result<Opti
         }
         _ => None,
     };
-    if own.is_some() || !online {
-        return Ok(own);
+    if found.is_none() && online {
+        // Multi-artist tags ("A; B, C") rarely match; LRCLIB knows the first artist.
+        let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
+        found = lrclib::lyrics(&track.title, artist, &track.album, track.secs);
     }
-    // Multi-artist tags ("A; B, C") rarely match; LRCLIB knows the first artist.
-    let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
-    Ok(lrclib::lyrics(&track.title, artist, &track.album, track.secs))
+    match (&found, cache, none_marker) {
+        (Some(text), Some(path), marker) => {
+            let _ = write_atomically(&path, text.as_bytes());
+            if let Some(marker) = marker {
+                let _ = std::fs::remove_file(marker);
+            }
+        }
+        // Only remember "none" when online lookup was allowed to try too.
+        (None, _, Some(marker)) if online => {
+            let _ = std::fs::write(marker, b"");
+        }
+        _ => {}
+    }
+    Ok(found)
 }
 
 /// English for a track's lyrics, asked for by the user. First an English

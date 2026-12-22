@@ -115,11 +115,73 @@ pub enum PlayerPanel {
     None,
 }
 
+/// Evening out loudness between tracks, from ReplayGain data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Levelling {
+    #[default]
+    Off,
+    /// Every track at the same loudness.
+    Track,
+    /// Albums keep their own quiet and loud tracks.
+    Album,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Repeat {
+    #[default]
+    Off,
+    /// Start the queue again when it ends.
+    All,
+    /// Play the same track again and again.
+    One,
+}
+
+/// How music is played. Saved with the other settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Playback {
+    /// Equaliser, pre-amp, balance and mono.
+    pub effects: crate::player::Effects,
+    pub levelling: Levelling,
+    /// Seconds one track overlaps the next; 0 turns crossfade off.
+    pub crossfade: f32,
+    /// Also crossfade when skipping by hand.
+    pub crossfade_on_skip: bool,
+    /// With crossfade off, join tracks with no gap.
+    pub gapless: bool,
+    /// 1.0 is normal speed. Pitch moves with it.
+    pub speed: f32,
+    /// Fade briefly when pausing and resuming instead of cutting.
+    pub fade_on_pause: bool,
+    pub repeat: Repeat,
+    /// Seconds the arrow keys jump.
+    pub seek_step: u32,
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Self {
+            effects: crate::player::Effects::default(),
+            levelling: Levelling::Off,
+            crossfade: 0.,
+            crossfade_on_skip: false,
+            gapless: true,
+            speed: 1.,
+            fade_on_pause: true,
+            repeat: Repeat::Off,
+            seek_step: 5,
+        }
+    }
+}
+
 /// The user's preferences. Unknown or missing fields fall back to defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    pub playback: Playback,
     /// Tint the app from the playing album's cover.
     pub cover_color: bool,
     /// Source colour (0xRRGGBB) used when not tinting from a cover.
@@ -131,8 +193,12 @@ pub struct Settings {
     pub visualizer: Visualizer,
     /// In the visualiser: show the track's name, file type and bitrate.
     pub visual_info: bool,
+    /// Show the track's quality as separate pills instead of one line of type.
+    pub visual_info_pills: bool,
     /// In the visualiser: show the line being sung, for timed lyrics.
     pub visual_lyrics: bool,
+    /// In the visualiser: show the English translation under the lyric line.
+    pub visual_translation: bool,
     pub lyrics_size: LyricsSize,
     /// Show a Latin-script reading under Chinese, Japanese and Korean lyrics.
     pub romanize_lyrics: bool,
@@ -150,6 +216,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::System,
+            playback: Playback::default(),
             cover_color: true,
             palette: 0x6750A4,
             color_style: ColorStyle::Tonal,
@@ -157,7 +224,9 @@ impl Default for Settings {
             auto_fetch: true,
             visualizer: Visualizer::Bars,
             visual_info: true,
+            visual_info_pills: false,
             visual_lyrics: true,
+            visual_translation: false,
             lyrics_size: LyricsSize::Medium,
             romanize_lyrics: true,
             furigana: true,

@@ -40,6 +40,42 @@ pub struct Track {
     /// File type in capitals ("FLAC", "MP3"), when known.
     #[serde(default)]
     pub format: Option<String>,
+    /// Bits per sample (16, 24), for formats that have one.
+    #[serde(default)]
+    pub bit_depth: Option<u8>,
+    /// Samples per second, when the source reports it.
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    /// ReplayGain in decibels: for this track on its own, and for its album.
+    #[serde(default)]
+    pub gain_track: Option<f32>,
+    #[serde(default)]
+    pub gain_album: Option<f32>,
+}
+
+impl Track {
+    /// The audio's quality on one line: "FLAC / 16 bit / 989 kbps / 44.1 kHz".
+    /// Parts the source did not report are left out; `playing_rate` (from the
+    /// player) fills in a missing sample rate.
+    pub fn quality(&self, playing_rate: Option<u32>) -> Option<String> {
+        let parts = self.quality_parts(playing_rate);
+        (!parts.is_empty()).then(|| parts.join(" / "))
+    }
+
+    /// The pieces of `quality`, in order: file type, bit depth, bitrate, sample rate.
+    pub fn quality_parts(&self, playing_rate: Option<u32>) -> Vec<String> {
+        let rate = self.sample_rate.or(playing_rate).filter(|r| *r > 0);
+        [
+            self.format.clone(),
+            self.bit_depth.filter(|b| *b > 0).map(|bits| format!("{bits} bit")),
+            self.bitrate.map(|kbps| format!("{kbps} kbps")),
+            // 44100 reads as 44.1, 48000 as 48.
+            rate.map(|hz| format!("{} kHz", (hz as f32 / 100.).round() / 10.)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +228,12 @@ impl Library {
     }
 }
 
+/// A ReplayGain tag value such as "-6.54 dB" as decibels.
+pub fn parse_gain(text: &str) -> Option<f32> {
+    let number = text.trim().trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace());
+    number.parse::<f32>().ok().filter(|gain| gain.is_finite() && gain.abs() <= 40.)
+}
+
 /// One line of lyrics; `at` is its start in seconds when the lyrics are timed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LyricLine {
@@ -340,6 +382,10 @@ mod tests {
             cover_id: None,
             bitrate: None,
             format: None,
+            bit_depth: None,
+            sample_rate: None,
+            gain_track: None,
+            gain_album: None,
         }
     }
 
@@ -402,6 +448,27 @@ mod tests {
         let plain_en = [line(None, "one"), line(None, "two")];
         assert_eq!(align(&plain, &plain_en).unwrap(), [Some("one".to_string()), None, Some("two".to_string())]);
         assert_eq!(align(&plain, &[line(None, "only one")]), None);
+    }
+
+    #[test]
+    fn describes_quality() {
+        let mut t = track("A", "B", 1, "c", 0);
+        assert_eq!(t.quality(None), None);
+        assert_eq!(t.quality(Some(48_000)).as_deref(), Some("48 kHz"));
+        (t.format, t.bit_depth, t.bitrate, t.sample_rate) = (Some("FLAC".into()), Some(16), Some(989), Some(44_100));
+        assert_eq!(t.quality(Some(48_000)).as_deref(), Some("FLAC / 16 bit / 989 kbps / 44.1 kHz"));
+        // Lossy files have no bit depth.
+        (t.format, t.bit_depth, t.bitrate) = (Some("MP3".into()), None, Some(320));
+        assert_eq!(t.quality(None).as_deref(), Some("MP3 / 320 kbps / 44.1 kHz"));
+    }
+
+    #[test]
+    fn parses_replaygain_tags() {
+        assert_eq!(parse_gain("-6.54 dB"), Some(-6.54));
+        assert_eq!(parse_gain("+2.1dB"), Some(2.1));
+        assert_eq!(parse_gain(" 0.00 "), Some(0.));
+        assert_eq!(parse_gain("loud"), None);
+        assert_eq!(parse_gain("999 dB"), None);
     }
 
     #[test]

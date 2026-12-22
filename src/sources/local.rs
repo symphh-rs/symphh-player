@@ -80,12 +80,18 @@ fn read_track(source_id: &str, path: PathBuf) -> Track {
         cover_id: None,
         bitrate: None,
         format: path.extension().and_then(|e| e.to_str()).map(str::to_uppercase),
+        bit_depth: None,
+        sample_rate: None,
+        gain_track: None,
+        gain_album: None,
     };
 
     match lofty::read_from_path(&path) {
         Ok(file) => {
             track.secs = file.properties().duration().as_secs() as u32;
             track.bitrate = file.properties().audio_bitrate().filter(|b| *b > 0);
+            track.bit_depth = file.properties().bit_depth().filter(|b| *b > 0);
+            track.sample_rate = file.properties().sample_rate().filter(|r| *r > 0);
             if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
                 let text = |v: Option<std::borrow::Cow<'_, str>>| {
                     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -102,6 +108,9 @@ fn read_track(source_id: &str, path: PathBuf) -> Track {
                 if let Some(v) = tag.get_string(ItemKey::AlbumArtist).map(str::trim).filter(|s| !s.is_empty()) {
                     track.album_artist = v.to_string();
                 }
+                let gain = |key| tag.get_string(key).and_then(crate::library::parse_gain);
+                track.gain_track = gain(ItemKey::ReplayGainTrackGain);
+                track.gain_album = gain(ItemKey::ReplayGainAlbumGain);
                 track.number = tag.track().unwrap_or(0);
                 track.disc = tag.disk().unwrap_or(1);
 

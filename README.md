@@ -21,6 +21,9 @@ builds are untested.
   source you add. Covers are cached locally.
 - **Playback** with a queue, shuffle, repeat, seeking and volume. The queue and
   your place in it come back after a restart.
+- **Playback options:** a ten-band equaliser with presets, volume levelling
+  from ReplayGain, crossfade, gapless playback, speed, balance, mono, a sleep
+  timer and stop-after-track.
 - **Tracks, liked songs and playlists.** Likes and playlists are kept on your
   computer; they are not synced to a server.
 - **Now-playing page** with the queue, lyrics, or the player alone.

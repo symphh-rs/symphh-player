@@ -15,6 +15,7 @@ dirs = "7.0.0"
 # `cargo update`, then build and test on macOS, Windows and Linux.
 gpui-kit = "=1.1.0"
 image = "0.25"
+keepawake = "0.6.1"
 keyring = "4.2.0"
 lindera = { version = "7.4.2", default-features = false, features = ["embed-ipadic"] }
 lofty = "0.26.0"

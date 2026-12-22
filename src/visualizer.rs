@@ -235,37 +235,6 @@ pub fn curve(levels: &[f32], detail: usize, closed: bool) -> Vec<f32> {
     out
 }
 
-/// The shape of the newest audio for waveform styles: `points` values, each
-/// -1.0..=1.0. Each value averages its slice of the window, which removes the
-/// hiss that makes a raw waveform look like noise, and the result is scaled
-/// up (at most 4x) so quiet passages are still visible.
-pub fn waveform(samples: &[f32], points: usize) -> Vec<f32> {
-    if samples.len() < WINDOW || points == 0 {
-        return vec![0.; points];
-    }
-    let recent = &samples[samples.len() - WINDOW..];
-    let mut out: Vec<f32> = (0..points)
-        .map(|i| {
-            let slice = &recent[i * WINDOW / points..((i + 1) * WINDOW / points).max(i * WINDOW / points + 1)];
-            slice.iter().sum::<f32>() / slice.len() as f32
-        })
-        .collect();
-    // Two light passes of neighbour blending round off the remaining jitter.
-    for _ in 0..2 {
-        let before = out.clone();
-        for i in 0..points {
-            let (left, right) = (before[i.saturating_sub(1)], before[(i + 1).min(points - 1)]);
-            out[i] = 0.25 * left + 0.5 * before[i] + 0.25 * right;
-        }
-    }
-    let peak = out.iter().fold(0f32, |m, v| m.max(v.abs()));
-    if peak > 1e-4 {
-        let gain = (0.9 / peak).min(4.);
-        out.iter_mut().for_each(|v| *v = (*v * gain).clamp(-1., 1.));
-    }
-    out
-}
-
 /// Bars drawn with block characters, `rows` lines tall, top line first.
 ///
 /// Each bar is two characters wide with a one-character gap, and its top is
@@ -325,10 +294,6 @@ pub fn ascii_wave(wave: &[f32], rows: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tone(hz: f32, rate: u32) -> Vec<f32> {
-        (0..WINDOW).map(|i| (2. * PI * hz * i as f32 / rate as f32).sin()).collect()
-    }
 
     /// Run the analyser on a steady signal for a while, as playback would.
     fn settle(analyzer: &mut Analyzer, samples: &[f32], frames: usize) -> Vec<f32> {
@@ -390,13 +355,6 @@ mod tests {
     fn silence_and_short_input_are_flat() {
         let mut analyzer = Analyzer::new(8);
         assert_eq!(settle(&mut analyzer, &vec![0.; WINDOW], 10), vec![0.; 8]);
-        assert_eq!(waveform(&[0.5; 3], 8), vec![0.; 8]);
-        // A slow, quiet tone comes out as a clear swing, scaled up to be visible.
-        let quiet: Vec<f32> = tone(43., 44_100).iter().map(|v| v * 0.1).collect();
-        let shape = waveform(&quiet, 64);
-        assert_eq!(shape.len(), 64);
-        let (low, high) = shape.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
-        assert!(high > 0.3 && low < -0.3, "{low} {high}");
     }
 
     #[test]
