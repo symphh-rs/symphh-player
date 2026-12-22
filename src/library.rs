@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Where a track's audio comes from.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Locator {
     /// A file on this machine.
     File(PathBuf),
@@ -57,8 +57,23 @@ pub struct Artist {
     pub albums: Vec<usize>,
 }
 
+/// What identifies a track across launches: its source and where in it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct TrackKey {
+    pub source_id: String,
+    pub locator: Locator,
+}
+
+impl Track {
+    pub fn key(&self) -> TrackKey {
+        TrackKey { source_id: self.source_id.clone(), locator: self.locator.clone() }
+    }
+}
+
 #[derive(Default)]
 pub struct Library {
+    /// Where each track is in `tracks`.
+    pub by_key: HashMap<TrackKey, usize>,
     pub tracks: Vec<Track>,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
@@ -132,7 +147,8 @@ impl Library {
                 album.cover_candidates.push(path);
             }
         }
-        let mut library = Self { tracks, albums, artists, album_of, recent_tracks, recent_albums };
+        let by_key = tracks.iter().enumerate().map(|(i, t)| (t.key(), i)).collect();
+        let mut library = Self { by_key, tracks, albums, artists, album_of, recent_tracks, recent_albums };
         library.refresh_covers();
         library
     }

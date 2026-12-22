@@ -22,8 +22,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::config::{self, ColorStyle, LyricsSize, PlayerPanel, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
-use crate::library::{Library, LyricLine, Locator, Track, current_lyric, format_time, hue_of, parse_lyrics};
+use crate::config::{self, Collections, Playlist, ColorStyle, LyricsSize, PlayerPanel, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric, format_time, hue_of, parse_lyrics};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::Player;
@@ -49,6 +49,9 @@ actions!(
         ToggleNowPlaying,
         OpenSettings,
         GoHome,
+        GoTracks,
+        GoPlaylists,
+        ToggleLike,
         GoAlbums,
         GoArtists,
         GoSources,
@@ -72,7 +75,7 @@ macro_rules! sec {
 }
 
 /// Every shortcut, in the order the Settings page lists them.
-const SHORTCUTS: [(&str, &str); 20] = [
+const SHORTCUTS: [(&str, &str); 23] = [
     ("space", "Play or pause"),
     (sec!("right"), "Next track"),
     (sec!("left"), "Previous track"),
@@ -87,10 +90,13 @@ const SHORTCUTS: [(&str, &str); 20] = [
     ("n", "Open or close now playing"),
     ("v", "Open or close the visualiser"),
     ("escape", "Back"),
+    ("l", "Like or unlike the playing track"),
     (sec!("1"), "Home"),
-    (sec!("2"), "Albums"),
-    (sec!("3"), "Artists"),
-    (sec!("4"), "Sources"),
+    (sec!("2"), "Tracks"),
+    (sec!("3"), "Albums"),
+    (sec!("4"), "Artists"),
+    (sec!("5"), "Playlists"),
+    (sec!("6"), "Sources"),
     (sec!(","), "Settings"),
     (sec!("/"), "Show these shortcuts"),
 ];
@@ -120,10 +126,13 @@ pub fn bind_keys(cx: &mut App) {
         bind("n", Box::new(ToggleNowPlaying), idle),
         bind("v", Box::new(ToggleVisualizer), idle),
         bind("escape", Box::new(GoBack), idle),
+        bind("l", Box::new(ToggleLike), idle),
         bind(sec!("1"), Box::new(GoHome), always),
-        bind(sec!("2"), Box::new(GoAlbums), always),
-        bind(sec!("3"), Box::new(GoArtists), always),
-        bind(sec!("4"), Box::new(GoSources), always),
+        bind(sec!("2"), Box::new(GoTracks), always),
+        bind(sec!("3"), Box::new(GoAlbums), always),
+        bind(sec!("4"), Box::new(GoArtists), always),
+        bind(sec!("5"), Box::new(GoPlaylists), always),
+        bind(sec!("6"), Box::new(GoSources), always),
         bind(sec!(","), Box::new(OpenSettings), always),
         bind(sec!("/"), Box::new(ShowShortcuts), always),
     ]
@@ -135,8 +144,46 @@ pub fn bind_keys(cx: &mut App) {
 
 type MenuAction = Rc<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
+/// With this many playlists or fewer, right-click menus list them by name;
+/// with more, they offer one "Add to playlist…" entry that opens a picker.
+const PLAYLISTS_IN_MENU: usize = 3;
+
+/// The "add to playlist" part of a right-click menu. `tracks` says which
+/// library tracks to add; `skip` is the playlist the menu was opened inside.
+fn playlist_items(
+    mut menu: gpui_kit::component::menu::PopupMenu,
+    shell: &WeakEntity<Shell>,
+    playlists: &[(String, String)],
+    skip: Option<&str>,
+    tracks: Rc<dyn Fn(&Shell) -> Vec<usize>>,
+) -> gpui_kit::component::menu::PopupMenu {
+    let offered: Vec<&(String, String)> = playlists.iter().filter(|(id, _)| Some(id.as_str()) != skip).collect();
+    if !offered.is_empty() && offered.len() <= PLAYLISTS_IN_MENU {
+        for (id, name) in offered {
+            let (id, tracks) = (id.clone(), tracks.clone());
+            menu = menu.item(menu_item(
+                shell,
+                format!("Add to {name}"),
+                Rc::new(move |this, _, cx| {
+                    let picked = tracks(this);
+                    this.add_to_playlist(&id, picked, cx)
+                }),
+            ));
+        }
+        return menu;
+    }
+    menu.item(menu_item(
+        shell,
+        "Add to playlist…",
+        Rc::new(move |this, _, cx| {
+            this.adding = Some(tracks(this));
+            cx.notify();
+        }),
+    ))
+}
+
 /// A right-click menu entry that runs `action` on the shell.
-fn menu_item(shell: &WeakEntity<Shell>, label: &'static str, action: MenuAction) -> PopupMenuItem {
+fn menu_item(shell: &WeakEntity<Shell>, label: impl Into<SharedString>, action: MenuAction) -> PopupMenuItem {
     let shell = shell.clone();
     PopupMenuItem::new(label).on_click(move |_, window, cx| {
         shell.update(cx, |this, cx| action(this, window, cx)).ok();
@@ -154,6 +201,18 @@ enum View {
     /// The full now-playing page with the queue.
     Player,
     Settings,
+    Tracks,
+    Playlists,
+    Liked,
+    /// A playlist, by id.
+    Playlist(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TrackSort {
+    Title,
+    Artist,
+    Added,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -166,17 +225,21 @@ enum AlbumSort {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Home,
+    Tracks,
     Albums,
     Artists,
+    Playlists,
     Sources,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Home, Tab::Albums, Tab::Artists, Tab::Sources];
+    const ALL: [Tab; 6] = [Tab::Home, Tab::Tracks, Tab::Albums, Tab::Artists, Tab::Playlists, Tab::Sources];
 
     fn label(self) -> &'static str {
         match self {
             Tab::Home => "Home",
+            Tab::Tracks => "Tracks",
+            Tab::Playlists => "Playlists",
             Tab::Albums => "Albums",
             Tab::Artists => "Artists",
             Tab::Sources => "Sources",
@@ -186,6 +249,8 @@ impl Tab {
     fn icon(self) -> Lucide {
         match self {
             Tab::Home => Lucide::House,
+            Tab::Tracks => Lucide::Music,
+            Tab::Playlists => Lucide::ListMusic,
             Tab::Albums => Lucide::Disc3,
             Tab::Artists => Lucide::MicVocal,
             Tab::Sources => Lucide::Server,
@@ -195,6 +260,8 @@ impl Tab {
     fn view(self) -> View {
         match self {
             Tab::Home => View::Home,
+            Tab::Tracks => View::Tracks,
+            Tab::Playlists => View::Playlists,
             Tab::Albums => View::Albums,
             Tab::Artists => View::Artists,
             Tab::Sources => View::Sources,
@@ -206,6 +273,8 @@ impl View {
     fn tab(&self) -> Option<Tab> {
         match self {
             View::Home => Some(Tab::Home),
+            View::Tracks => Some(Tab::Tracks),
+            View::Playlists | View::Liked | View::Playlist(_) => Some(Tab::Playlists),
             View::Albums | View::Album { .. } => Some(Tab::Albums),
             View::Artists | View::Artist(_) => Some(Tab::Artists),
             View::Sources => Some(Tab::Sources),
@@ -257,6 +326,20 @@ pub struct Shell {
     /// One-line message shown above the page (errors, notes).
     notice: Option<String>,
     settings: Settings,
+    /// Liked songs and playlists.
+    collections: Collections,
+    track_sort: TrackSort,
+    /// Track indices in the order the Tracks page shows them.
+    track_view: Vec<usize>,
+    tracks_scroll: UniformListScrollHandle,
+    playlist_scroll: UniformListScrollHandle,
+    /// Name field for a new playlist, and whether it is showing.
+    new_playlist: Entity<InputState>,
+    naming_playlist: bool,
+    /// Tracks waiting for a playlist to be picked in the Add to playlist dialog.
+    adding: Option<Vec<usize>>,
+    /// Playlist id waiting for a second click on Delete.
+    confirm_delete: Option<String>,
     album_sort: AlbumSort,
     /// Show only albums with tracks from this source id.
     source_filter: Option<String>,
@@ -279,6 +362,8 @@ pub struct Shell {
     lyrics: Lyrics,
     /// A Latin-script reading for each lyric line that has one.
     lyric_readings: Vec<Option<String>>,
+    /// For Japanese lines with kanji: the line split up with furigana.
+    lyric_ruby: Vec<Option<Vec<crate::romanize::Ruby>>>,
     lyrics_scroll: ScrollHandle,
     /// The line the lyrics view last scrolled to.
     lyric_line: Option<usize>,
@@ -385,6 +470,11 @@ impl Shell {
         ];
 
         let mut notice = None;
+        let new_playlist = cx.new(|cx| InputState::new(window, cx).placeholder("Late night drive"));
+        let collections = config::load_collections().unwrap_or_else(|err| {
+            notice = Some(format!("Could not load your playlists: {err:#}"));
+            Collections::default()
+        });
         let player = match Player::open() {
             Ok(player) => Some(player),
             Err(err) => {
@@ -412,6 +502,15 @@ impl Shell {
             confirm_remove: None,
             notice,
             settings,
+            collections,
+            track_sort: TrackSort::Title,
+            track_view: Vec::new(),
+            tracks_scroll: UniformListScrollHandle::new(),
+            playlist_scroll: UniformListScrollHandle::new(),
+            new_playlist,
+            naming_playlist: false,
+            adding: None,
+            confirm_delete: None,
             album_sort: AlbumSort::Added,
             source_filter: None,
             album_view: Vec::new(),
@@ -425,6 +524,7 @@ impl Shell {
             wave: vec![0.; 48],
             lyrics: Lyrics::Unloaded,
             lyric_readings: Vec::new(),
+            lyric_ruby: Vec::new(),
             lyrics_scroll: ScrollHandle::new(),
             lyric_line: None,
             lyric_target: None,
@@ -604,6 +704,7 @@ impl Shell {
             self.source_filter = None;
         }
         self.refresh_album_view();
+        self.refresh_track_view();
         self.fetch_online_covers(cx);
         self.refresh_results(cx);
         cx.notify();
@@ -626,6 +727,110 @@ impl Shell {
             view.retain(|&i| lib.albums[i].tracks.iter().any(|&t| &lib.tracks[t].source_id == source));
         }
         self.album_view = view;
+    }
+
+    /// Order the Tracks page by the chosen sort.
+    fn refresh_track_view(&mut self) {
+        let lib = &self.library;
+        self.track_view = match self.track_sort {
+            TrackSort::Added => lib.recent_tracks.clone(),
+            // The library is already ordered by artist, album, then track number.
+            TrackSort::Artist => (0..lib.tracks.len()).collect(),
+            TrackSort::Title => {
+                let mut all: Vec<usize> = (0..lib.tracks.len()).collect();
+                all.sort_by_cached_key(|&i| lib.tracks[i].title.to_lowercase());
+                all
+            }
+        };
+    }
+
+    fn save_collections(&mut self) {
+        if let Err(err) = config::save_collections(&self.collections) {
+            self.notice = Some(format!("Could not save your playlists: {err:#}"));
+        }
+    }
+
+    fn is_liked(&self, key: &TrackKey) -> bool {
+        self.collections.liked.contains(key)
+    }
+
+    fn toggle_like(&mut self, key: TrackKey, cx: &mut Context<Self>) {
+        match self.collections.liked.iter().position(|k| *k == key) {
+            Some(at) => {
+                self.collections.liked.remove(at);
+            }
+            None => self.collections.liked.push(key),
+        }
+        self.save_collections();
+        cx.notify();
+    }
+
+    /// Library indices of the liked songs, newest like first. Tracks whose
+    /// source is not loaded (yet) are skipped, not forgotten.
+    fn liked_tracks(&self) -> Vec<usize> {
+        self.collections.liked.iter().rev().filter_map(|k| self.library.by_key.get(k).copied()).collect()
+    }
+
+    fn playlist(&self, id: &str) -> Option<&Playlist> {
+        self.collections.playlists.iter().find(|p| p.id == id)
+    }
+
+    fn playlist_tracks(&self, id: &str) -> Vec<usize> {
+        self.playlist(id)
+            .map(|p| p.tracks.iter().filter_map(|k| self.library.by_key.get(k).copied()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Create a playlist from the name field. Returns its id.
+    fn create_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let name = self.new_playlist.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let id = config::new_id();
+        self.collections.playlists.push(Playlist { id: id.clone(), name, tracks: Vec::new() });
+        self.save_collections();
+        self.naming_playlist = false;
+        self.new_playlist.update(cx, |input, cx| input.set_value("", window, cx));
+        // The name field is about to disappear; keep focus in the window so shortcuts work.
+        self.focus.focus(window, cx);
+        cx.notify();
+        Some(id)
+    }
+
+    /// Add library tracks to a playlist, skipping ones already in it.
+    fn add_to_playlist(&mut self, id: &str, tracks: Vec<usize>, cx: &mut Context<Self>) {
+        let keys: Vec<TrackKey> = tracks.into_iter().map(|i| self.library.tracks[i].key()).collect();
+        let Some(playlist) = self.collections.playlists.iter_mut().find(|p| p.id == id) else { return };
+        let before = playlist.tracks.len();
+        for key in keys {
+            if !playlist.tracks.contains(&key) {
+                playlist.tracks.push(key);
+            }
+        }
+        let (added, name) = (playlist.tracks.len() - before, playlist.name.clone());
+        self.notice = Some(if added == 0 {
+            format!("Already in {name}.")
+        } else {
+            format!("Added {} to {name}.", plural(added, "track"))
+        });
+        self.save_collections();
+        cx.notify();
+    }
+
+    fn remove_from_playlist(&mut self, id: &str, key: &TrackKey, cx: &mut Context<Self>) {
+        if let Some(playlist) = self.collections.playlists.iter_mut().find(|p| p.id == id) {
+            playlist.tracks.retain(|k| k != key);
+            self.save_collections();
+            cx.notify();
+        }
+    }
+
+    fn delete_playlist(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.collections.playlists.retain(|p| p.id != id);
+        self.confirm_delete = None;
+        self.save_collections();
+        self.go(View::Playlists, window, cx);
     }
 
     fn save_settings(&mut self) {
@@ -754,7 +959,11 @@ impl Shell {
             let japanese = crate::romanize::looks_japanese(lines.iter().map(|l| l.text.as_str()));
             let readings: Vec<Option<String>> =
                 lines.iter().map(|l| crate::romanize::romanize(&l.text, japanese)).collect();
-            anyhow::Ok((lines, readings))
+            let ruby: Vec<Option<Vec<crate::romanize::Ruby>>> = lines
+                .iter()
+                .map(|l| if japanese { crate::romanize::furigana(&l.text) } else { None })
+                .collect();
+            anyhow::Ok((lines, readings, ruby))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -763,11 +972,12 @@ impl Shell {
                 if this.generation != generation {
                     return;
                 }
-                let (lines, readings) = result.unwrap_or_else(|err| {
+                let (lines, readings, ruby) = result.unwrap_or_else(|err| {
                     log::warn!("lyrics: {err:#}");
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), Vec::new(), Vec::new())
                 });
                 this.lyric_readings = readings;
+                this.lyric_ruby = ruby;
                 this.lyrics = if lines.is_empty() { Lyrics::Missing } else { Lyrics::Ready(lines) };
                 cx.notify();
             })
@@ -993,6 +1203,7 @@ impl Shell {
         self.scrub = None;
         self.lyrics = Lyrics::Unloaded;
         self.lyric_readings.clear();
+        self.lyric_ruby.clear();
         self.lyric_line = None;
         self.lyric_target = None;
         self.lyric_hold = None;
@@ -1339,6 +1550,11 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.adding.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if self.visualizer_open {
             // First Escape leaves fullscreen but keeps the visualiser filling
             // the window; the next one (or the only one, if already windowed) closes it.
@@ -1354,37 +1570,70 @@ impl Shell {
             View::Player => self.before_player.clone(),
             View::Album { .. } => View::Albums,
             View::Artist(_) => View::Artists,
+            View::Liked | View::Playlist(_) => View::Playlists,
             View::Settings => View::Home,
             _ => return,
         };
         self.go(target, window, cx);
     }
 
-    /// Right-click menu for a library track.
-    fn track_menu(&self, row: Stateful<Div>, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// Right-click menu for a library track. In a playlist's own page
+    /// (`inside`), it also offers to take the track out of that playlist.
+    fn track_menu_in(
+        &self,
+        row: Stateful<Div>,
+        index: usize,
+        inside: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let shell = cx.weak_entity();
         let track = &self.library.tracks[index];
+        let key = track.key();
+        let liked = self.is_liked(&key);
         let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
         let artist = View::Artist(track.album_artist.clone());
+        let playlists: Vec<(String, String)> =
+            self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
         row.context_menu(move |menu, _, _| {
-            let (album, artist) = (album.clone(), artist.clone());
-            menu.item(menu_item(&shell, "Play next", Rc::new(move |this, w, cx| this.enqueue(vec![index], true, w, cx))))
+            let (album, artist, key) = (album.clone(), artist.clone(), key.clone());
+            let mut menu = menu
+                .item(menu_item(&shell, "Play next", Rc::new(move |this, w, cx| this.enqueue(vec![index], true, w, cx))))
                 .item(menu_item(
                     &shell,
                     "Add to queue",
                     Rc::new(move |this, w, cx| this.enqueue(vec![index], false, w, cx)),
                 ))
                 .separator()
+                .item(menu_item(&shell, if liked { "Unlike" } else { "Like" }, {
+                    let key = key.clone();
+                    Rc::new(move |this, _, cx| this.toggle_like(key.clone(), cx))
+                }));
+            menu = playlist_items(menu, &shell, &playlists, inside.as_deref(), Rc::new(move |_| vec![index]));
+            if let Some(id) = inside.clone() {
+                let key = key.clone();
+                menu = menu.item(menu_item(
+                    &shell,
+                    "Remove from this playlist",
+                    Rc::new(move |this, _, cx| this.remove_from_playlist(&id, &key, cx)),
+                ));
+            }
+            menu.separator()
                 .item(menu_item(&shell, "Go to album", Rc::new(move |this, w, cx| this.go(album.clone(), w, cx))))
                 .item(menu_item(&shell, "Go to artist", Rc::new(move |this, w, cx| this.go(artist.clone(), w, cx))))
         })
         .into_any_element()
     }
 
+    fn track_menu(&self, row: Stateful<Div>, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        self.track_menu_in(row, index, None, cx)
+    }
+
     /// Right-click menu for an album card or row.
     fn album_menu(&self, row: Stateful<Div>, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let shell = cx.weak_entity();
         let artist = View::Artist(self.library.albums[index].artist.clone());
+        let playlists: Vec<(String, String)> =
+            self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
         row.context_menu(move |menu, _, _| {
             let artist = artist.clone();
             menu.item(menu_item(
@@ -1412,6 +1661,7 @@ impl Shell {
                 }),
             ))
             .separator()
+            .map(|menu| playlist_items(menu, &shell, &playlists, None, Rc::new(move |this| this.album_tracks(index))))
             .item(menu_item(&shell, "Go to artist", Rc::new(move |this, w, cx| this.go(artist.clone(), w, cx))))
         })
         .into_any_element()
@@ -1553,6 +1803,8 @@ impl Shell {
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
         self.confirm_remove = None;
+        self.confirm_delete = None;
+        self.naming_playlist = false;
         // Leaving search shows the page that was asked for.
         self.search.update(cx, |input, cx| input.set_value("", window, cx));
         self.results.clear();
@@ -1704,6 +1956,10 @@ impl Shell {
                 }
             }
             View::Home => self.home_page(p, cx),
+            View::Tracks => self.tracks_page(p, cx),
+            View::Playlists => self.playlists_page(p, cx),
+            View::Liked => self.track_list_page(None, p, cx),
+            View::Playlist(id) => self.track_list_page(Some(id.clone()), p, cx),
             View::Albums => self.albums_page(p, cx),
             View::Artists => self.artists_page(p, cx),
             View::Album { artist, title } => self.album_page(artist, title, p, cx),
@@ -1899,12 +2155,25 @@ impl Shell {
                     .w(px(art))
                     .gap_1()
                     .child(
-                        div()
-                            .font_family(DISPLAY_FONT)
-                            .text_size(px(26.))
-                            .line_height(px(32.))
-                            .truncate()
-                            .child(track.title.clone()),
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(DISPLAY_FONT)
+                                    .text_size(px(26.))
+                                    .line_height(px(32.))
+                                    .truncate()
+                                    .child(track.title.clone()),
+                            )
+                            .child({
+                                let (key, liked) = (track.key(), self.is_liked(&track.key()));
+                                icon_button("page-like", IconName::Heart, if liked { "Unlike" } else { "Like" })
+                                    .selected(liked)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(key.clone(), cx)))
+                            }),
                     )
                     .child(
                         div()
@@ -2022,6 +2291,7 @@ impl Shell {
                         let timed = lines.iter().any(|l| l.at.is_some());
                         let size = self.settings.lyrics_size.px();
                         let readings = self.settings.romanize_lyrics;
+                        let furigana = self.settings.furigana;
                         let rows: Vec<_> = lines
                             .iter()
                             .enumerate()
@@ -2052,9 +2322,33 @@ impl Shell {
                                     .when(timed && !current, |d| {
                                         d.text_color(if sung { p.outline } else { p.on_surface_variant })
                                     })
-                                    .child(
-                                        div().text_size(px(size)).line_height(px(size * 1.4)).child(line.text.clone()),
-                                    )
+                                    .child(match self.lyric_ruby.get(i).cloned().flatten().filter(|_| furigana) {
+                                        // Japanese with kanji: each kanji run carries its reading above it.
+                                        Some(pieces) => h_flex()
+                                            .flex_wrap()
+                                            .items_end()
+                                            .text_size(px(size))
+                                            .line_height(px(size * 1.4))
+                                            .children(pieces.into_iter().map(|piece| {
+                                                v_flex()
+                                                    .items_center()
+                                                    .children(piece.reading.map(|reading| {
+                                                        div()
+                                                            .text_size(px(size * 0.46))
+                                                            .line_height(px(size * 0.56))
+                                                            .font_weight(FontWeight::NORMAL)
+                                                            .whitespace_nowrap()
+                                                            .child(reading)
+                                                    }))
+                                                    .child(div().whitespace_nowrap().child(piece.text))
+                                            }))
+                                            .into_any_element(),
+                                        None => div()
+                                            .text_size(px(size))
+                                            .line_height(px(size * 1.4))
+                                            .child(line.text.clone())
+                                            .into_any_element(),
+                                    })
                                     .when_some(reading, |d, reading| {
                                         d.child(
                                             div()
@@ -2353,6 +2647,106 @@ impl Shell {
             )
     }
 
+    /// The Add to playlist dialog: pick a playlist, or name a new one.
+    fn playlist_picker(&self, tracks: &[usize], p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let what = match tracks {
+            [one] => self.library.tracks.get(*one).map(|t| t.title.clone()).unwrap_or_default(),
+            many => plural(many.len(), "track"),
+        };
+        let rows: Vec<_> = self
+            .collections
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(n, list)| {
+                let id = list.id.clone();
+                h_flex()
+                    .id(("pick-playlist", n))
+                    .h(px(52.))
+                    .flex_none()
+                    .px_3()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(tracks) = this.adding.take() {
+                            this.add_to_playlist(&id, tracks, cx);
+                        }
+                        this.focus.focus(window, cx);
+                    }))
+                    .child(Icon::new(Lucide::ListMusic).text_color(p.on_surface_variant))
+                    .child(div().flex_1().min_w_0().truncate().child(list.name.clone()))
+                    .child(
+                        div().flex_none().text_sm().text_color(p.on_surface_variant).child(plural(list.tracks.len(), "track")),
+                    )
+            })
+            .collect();
+        div()
+            .id("picker-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui_kit::black().opacity(0.5))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.adding = None;
+                this.focus.focus(window, cx);
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("picker-card")
+                    .w(px(440.))
+                    .max_h(px(560.))
+                    .p_6()
+                    .gap_4()
+                    .rounded(px(28.))
+                    .bg(p.surface_container_high)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().font_family(DISPLAY_FONT).text_size(px(24.)).child("Add to playlist"))
+                            .child(div().text_sm().text_color(p.on_surface_variant).truncate().child(what)),
+                    )
+                    .when(!rows.is_empty(), |card| {
+                        card.child(
+                            v_flex().id("picker-list").flex_1().min_h_0().overflow_y_scrollbar().children(rows),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_end()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(p.on_surface_variant).child("New playlist"))
+                                    .child(Input::new(&self.new_playlist)),
+                            )
+                            .child(
+                                Button::new("create-and-add")
+                                    .primary()
+                                    .rounded(ButtonRounded::Size(px(20.)))
+                                    .label("Create and add")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        // Needs a name; stays open until there is one.
+                                        if let Some(id) = this.create_playlist(window, cx) {
+                                            if let Some(tracks) = this.adding.take() {
+                                                this.add_to_playlist(&id, tracks, cx);
+                                            }
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     /// The Ctrl+/ overlay listing every shortcut. Click outside or press Escape to close.
     fn shortcuts_overlay(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let half = SHORTCUTS.len().div_ceil(2);
@@ -2570,6 +2964,20 @@ impl Shell {
                         p,
                     ))
                     .child(setting_row(
+                        "Furigana over kanji",
+                        "In Japanese lyrics, prints each kanji's reading in small kana above it.",
+                        Switch::new("furigana")
+                            .checked(self.settings.furigana)
+                            .accessibility_label("Furigana over kanji")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.settings.furigana = *on;
+                                this.save_settings();
+                                this.lyric_line = None;
+                                cx.notify();
+                            })),
+                        p,
+                    ))
+                    .child(setting_row(
                         "Romanise Chinese, Japanese and Korean",
                         "Shows how each line is pronounced, in Latin letters, under the original.",
                         Switch::new("romanize")
@@ -2751,6 +3159,11 @@ impl Shell {
                         .child(track.album.clone()),
                 )
             })
+            .child(
+                div().w(px(20.)).flex_none().children(
+                    self.is_liked(&track.key()).then(|| Icon::new(IconName::Heart).small().text_color(p.primary)),
+                ),
+            )
             .child(h_flex().w(px(88.)).flex_none().child(chip(source, p)))
             .child(
                 div()
@@ -2761,6 +3174,289 @@ impl Shell {
                     .text_color(p.on_surface_variant)
                     .child(if track.secs == 0 { "–".to_string() } else { format_time(track.secs) }),
             )
+    }
+
+    /// Every track in the library.
+    fn tracks_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.track_view.len();
+        let list = uniform_list(
+            "all-tracks",
+            count,
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let p = cx.m3();
+                range
+                    .map(|n| {
+                        let index = this.track_view[n];
+                        let row = this.track_row(("all-track", n), index, None, p).on_click(cx.listener(
+                            move |this, _, window, cx| this.play(this.track_view.clone(), n, window, cx),
+                        ));
+                        this.track_menu(row, index, cx)
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        );
+        list_page()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_8()
+                    .pt_8()
+                    .pb_4()
+                    .gap_4()
+                    .items_end()
+                    .justify_between()
+                    .child(
+                        v_flex().gap_1().child(headline("Tracks")).child(
+                            div().text_sm().text_color(p.on_surface_variant).child(plural(count, "track")),
+                        ),
+                    )
+                    .child(segmented(
+                        "track-sort",
+                        &["Title", "Artist", "Recently added"],
+                        match self.track_sort {
+                            TrackSort::Title => 0,
+                            TrackSort::Artist => 1,
+                            TrackSort::Added => 2,
+                        },
+                        cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                            this.track_sort = match picked.first() {
+                                Some(1) => TrackSort::Artist,
+                                Some(2) => TrackSort::Added,
+                                _ => TrackSort::Title,
+                            };
+                            this.refresh_track_view();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(scrolling_list(list, &self.tracks_scroll))
+            .into_any_element()
+    }
+
+    /// Liked songs first, then the user's playlists, with a way to make one.
+    fn playlists_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let entry = |id: ElementId, icon: Icon, name: String, count: usize, view: View, cx: &mut Context<Self>| {
+            h_flex()
+                .id(id)
+                .h(px(72.))
+                .px_4()
+                .gap_4()
+                .items_center()
+                .rounded(px(16.))
+                .bg(p.surface_container_low)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.surface_container_high))
+                .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+                .child(
+                    div()
+                        .size(px(44.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(12.))
+                        .bg(p.secondary_container)
+                        .child(icon.text_color(p.on_secondary_container)),
+                )
+                .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).truncate().child(name))
+                .child(div().flex_none().text_sm().text_color(p.on_surface_variant).child(plural(count, "track")))
+        };
+        let liked = entry(
+            "liked-songs".into(),
+            Icon::new(IconName::Heart),
+            "Liked songs".to_string(),
+            self.collections.liked.len(),
+            View::Liked,
+            cx,
+        );
+        let rows: Vec<_> = self
+            .collections
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(n, list)| {
+                entry(
+                    ("playlist", n).into(),
+                    Icon::new(Lucide::ListMusic),
+                    list.name.clone(),
+                    list.tracks.len(),
+                    View::Playlist(list.id.clone()),
+                    cx,
+                )
+            })
+            .collect();
+        let naming = self.naming_playlist.then(|| {
+            h_flex()
+                .p_4()
+                .gap_3()
+                .items_end()
+                .rounded(px(16.))
+                .bg(p.surface_container_low)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.on_surface_variant).child("Playlist name"))
+                        .child(Input::new(&self.new_playlist)),
+                )
+                .child(
+                    Button::new("cancel-playlist")
+                        .ghost()
+                        .rounded(ButtonRounded::Size(px(20.)))
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.naming_playlist = false;
+                            this.focus.focus(window, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("create-playlist")
+                        .primary()
+                        .rounded(ButtonRounded::Size(px(20.)))
+                        .label("Create playlist")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.create_playlist(window, cx);
+                        })),
+                )
+        });
+        scroll_page("playlists")
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_end()
+                    .gap_4()
+                    .child(
+                        v_flex().gap_1().child(headline("Playlists")).child(
+                            div()
+                                .text_sm()
+                                .text_color(p.on_surface_variant)
+                                .child("Kept on this computer. Right-click a track or album to add it to one."),
+                        ),
+                    )
+                    .child(
+                        Button::new("new-playlist")
+                            .primary()
+                            .rounded(ButtonRounded::Size(px(20.)))
+                            .icon(Icon::new(IconName::Plus))
+                            .label("New playlist")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.naming_playlist = true;
+                                this.new_playlist.update(cx, |input, cx| input.focus(window, cx));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(naming)
+            .child(v_flex().gap_2().child(liked).children(rows))
+            .into_any_element()
+    }
+
+    /// Liked songs (`id` is `None`) or one playlist.
+    fn track_list_page(&self, id: Option<String>, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let (name, tracks, saved) = match &id {
+            None => ("Liked songs".to_string(), self.liked_tracks(), self.collections.liked.len()),
+            Some(id) => match self.playlist(id) {
+                Some(list) => (list.name.clone(), self.playlist_tracks(id), list.tracks.len()),
+                None => {
+                    return empty_state(Lucide::ListMusic, "Playlist not found", "It may have been deleted.", p)
+                        .into_any_element();
+                }
+            },
+        };
+        let count = tracks.len();
+        // Tracks whose source is still loading, or was removed, can't be shown.
+        let hidden = saved - count;
+        let confirming = id.is_some() && self.confirm_delete == id;
+        let play_all = tracks.clone();
+        let inside = id.clone();
+        let list = uniform_list(
+            "playlist-tracks",
+            count,
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let p = cx.m3();
+                range
+                    .filter_map(|n| {
+                        let index = *tracks.get(n)?;
+                        let queue = tracks.clone();
+                        let row = this
+                            .track_row(("playlist-track", n), index, None, p)
+                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                        Some(this.track_menu_in(row, index, inside.clone(), cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        );
+        let delete = id.clone().map(|id| {
+            let button = Button::new("delete-playlist")
+                .rounded(ButtonRounded::Size(px(20.)))
+                .label(if confirming { "Confirm delete" } else { "Delete playlist" });
+            let button = if confirming { button.danger() } else { button.ghost() };
+            button.on_click(cx.listener(move |this, _, window, cx| {
+                if this.confirm_delete.as_ref() == Some(&id) {
+                    this.delete_playlist(&id, window, cx);
+                } else {
+                    this.confirm_delete = Some(id.clone());
+                    cx.notify();
+                }
+            }))
+        });
+        list_page()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .px_8()
+                    .pt_6()
+                    .pb_4()
+                    .gap_3()
+                    .child(back_button(
+                        "Playlists",
+                        cx.listener(|this, _, window, cx| this.go(View::Playlists, window, cx)),
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .items_end()
+                            .justify_between()
+                            .child(
+                                v_flex().gap_1().min_w_0().child(headline_text(name)).child(
+                                    div().text_sm().text_color(p.on_surface_variant).child(if hidden > 0 {
+                                        format!("{} · {hidden} not available right now", plural(count, "track"))
+                                    } else {
+                                        plural(count, "track")
+                                    }),
+                                ),
+                            )
+                            .child(
+                                h_flex().gap_2().flex_none().children(delete).child(
+                                    Button::new("play-list")
+                                        .primary()
+                                        .rounded(ButtonRounded::Size(px(20.)))
+                                        .icon(Icon::new(IconName::Play))
+                                        .label("Play")
+                                        .disabled(count == 0)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.play(play_all.clone(), 0, window, cx)
+                                        })),
+                                ),
+                            ),
+                    ),
+            )
+            .child(if count == 0 {
+                div()
+                    .flex_1()
+                    .px_8()
+                    .text_sm()
+                    .text_color(p.on_surface_variant)
+                    .child(if id.is_none() {
+                        "No liked songs yet. Press L while a track plays, or right-click a track and choose Like."
+                    } else {
+                        "This playlist is empty. Right-click a track or album and choose Add to it."
+                    })
+            } else {
+                scrolling_list(list, &self.playlist_scroll)
+            })
+            .into_any_element()
     }
 
     fn search_page(&self, query: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -3318,7 +4014,16 @@ impl Shell {
                                 .truncate()
                                 .child(if self.loading { "Loading…".to_string() } else { t.artist.clone() }),
                         ),
-                ),
+                )
+                .child({
+                    let (key, liked) = (t.key(), self.is_liked(&t.key()));
+                    icon_button("bar-like", IconName::Heart, if liked { "Unlike" } else { "Like" })
+                        .selected(liked)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_like(key.clone(), cx);
+                        }))
+                }),
             None => h_flex()
                 .id("now-playing")
                 .w(px(320.))
@@ -3472,6 +4177,7 @@ impl Render for Shell {
             self.visualizer_open = false;
         }
         let visualizer = self.visualizer_open.then(|| self.visualizer_view(window, p, cx).into_any_element());
+        let picker = self.adding.clone().map(|tracks| self.playlist_picker(&tracks, p, cx).into_any_element());
         let shortcuts = self.show_shortcuts.then(|| self.shortcuts_overlay(p, cx).into_any_element());
         // Shortcuts need focus somewhere inside the window.
         if window.focused(cx).is_none() {
@@ -3480,6 +4186,7 @@ impl Render for Shell {
         let tab = |view: View| move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.go(view.clone(), window, cx);
         let (home, albums, artists, sources, settings) =
             (tab(View::Home), tab(View::Albums), tab(View::Artists), tab(View::Sources), tab(View::Settings));
+        let (all_tracks, playlists) = (tab(View::Tracks), tab(View::Playlists));
         v_flex()
             .relative()
             .key_context("Shell")
@@ -3517,6 +4224,13 @@ impl Render for Shell {
                 cx.notify();
             }))
             .on_action(cx.listener(move |this, _: &GoHome, window, cx| home(this, window, cx)))
+            .on_action(cx.listener(move |this, _: &GoTracks, window, cx| all_tracks(this, window, cx)))
+            .on_action(cx.listener(move |this, _: &GoPlaylists, window, cx| playlists(this, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleLike, _, cx| {
+                if let Some(key) = this.current().map(|t| t.key()) {
+                    this.toggle_like(key, cx);
+                }
+            }))
             .on_action(cx.listener(move |this, _: &GoAlbums, window, cx| albums(this, window, cx)))
             .on_action(cx.listener(move |this, _: &GoArtists, window, cx| artists(this, window, cx)))
             .on_action(cx.listener(move |this, _: &GoSources, window, cx| sources(this, window, cx)))
@@ -3542,6 +4256,7 @@ impl Render for Shell {
             )
             .child(player)
             .children(visualizer)
+            .children(picker)
             .children(shortcuts)
     }
 }

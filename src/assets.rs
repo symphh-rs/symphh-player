@@ -19,6 +19,8 @@ gpui_kit::assets::icon_assets!(
         Repeat,
         Volume2,
         ListStart,
+        ListMusic,
+        Music,
         LayoutGrid,
         List,
     ]

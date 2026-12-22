@@ -103,6 +103,78 @@ fn japanese_line(line: &str) -> Option<String> {
     Some(out)
 }
 
+/// A piece of a Japanese line: its text, and for kanji the hiragana reading
+/// to print above it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ruby {
+    pub text: String,
+    pub reading: Option<String>,
+}
+
+fn to_hiragana(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            // Katakana sits exactly 0x60 above hiragana.
+            '\u{30A1}'..='\u{30F6}' => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+            other => other,
+        })
+        .collect()
+}
+
+/// A Japanese line split so each run of kanji carries its reading (furigana).
+/// Kana that the word already spells out (okurigana) are left outside the
+/// reading. `None` when the line has no kanji or the dictionary is unavailable.
+pub fn furigana(line: &str) -> Option<Vec<Ruby>> {
+    if !line.chars().any(is_han) {
+        return None;
+    }
+    let segmenter = japanese_segmenter()?;
+    let mut tokens = segmenter.segment(std::borrow::Cow::Borrowed(line)).ok()?;
+    let mut out: Vec<Ruby> = Vec::new();
+    let plain = |out: &mut Vec<Ruby>, text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        match out.last_mut() {
+            Some(Ruby { text: last, reading: None }) => last.push_str(text),
+            _ => out.push(Ruby { text: text.to_string(), reading: None }),
+        }
+    };
+    for token in tokens.iter_mut() {
+        let surface = token.surface.to_string();
+        let reading = token.details().get(7).map(|d| d.to_string()).filter(|d| d != "*");
+        let (Some(reading), true) = (reading, surface.chars().any(is_han)) else {
+            plain(&mut out, &surface);
+            continue;
+        };
+        let word: Vec<char> = surface.chars().collect();
+        let said: Vec<char> = to_hiragana(&reading).chars().collect();
+        let same = |a: char, b: char| is_kana(a) && to_hiragana(&a.to_string()) == b.to_string();
+        // Peel kana the word shares with its reading off both ends.
+        let mut head = 0;
+        while head < word.len() && head < said.len() && same(word[head], said[head]) {
+            head += 1;
+        }
+        let mut tail = 0;
+        while tail < word.len() - head
+            && tail < said.len() - head
+            && same(word[word.len() - 1 - tail], said[said.len() - 1 - tail])
+        {
+            tail += 1;
+        }
+        let core: String = word[head..word.len() - tail].iter().collect();
+        let over: String = said[head..said.len() - tail].iter().collect();
+        plain(&mut out, &word[..head].iter().collect::<String>());
+        if over.is_empty() {
+            plain(&mut out, &core);
+        } else {
+            out.push(Ruby { text: core, reading: Some(over) });
+        }
+        plain(&mut out, &word[word.len() - tail..].iter().collect::<String>());
+    }
+    Some(out)
+}
+
 /// The romanised line, or `None` when there is nothing to romanise.
 /// `japanese` says how to treat Han characters (see `looks_japanese`).
 pub fn romanize(line: &str, japanese: bool) -> Option<String> {
@@ -335,6 +407,21 @@ mod tests {
         assert_eq!(romanize("東京へ行った", true).as_deref(), Some("toukyou e itta"));
         assert_eq!(romanize("私は音楽が好きです", true).as_deref(), Some("watashi wa ongaku ga suki desu"));
         assert_eq!(romanize("ありがとう、world", true).as_deref(), Some("arigatou、world"));
+    }
+
+    #[test]
+    fn furigana_sits_over_kanji_only() {
+        let show = |line: &str| -> Vec<(String, Option<String>)> {
+            furigana(line).unwrap().into_iter().map(|r| (r.text, r.reading)).collect()
+        };
+        let r = |t: &str, k: &str| (t.to_string(), Some(k.to_string()));
+        let t = |t: &str| (t.to_string(), None);
+        assert_eq!(show("君の名は"), [r("君", "きみ"), t("の"), r("名", "な"), t("は")]);
+        // The kana ending of 行った is not repeated in the reading.
+        assert_eq!(show("東京へ行った"), [r("東京", "とうきょう"), t("へ"), r("行", "い"), t("った")]);
+        assert_eq!(show("好きです"), [r("好", "す"), t("きです")]);
+        assert_eq!(furigana("ありがとう"), None);
+        assert_eq!(furigana("hello"), None);
     }
 
     #[test]

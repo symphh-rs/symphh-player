@@ -21,10 +21,13 @@ builds are untested.
   source you add. Covers are cached locally.
 - **Playback** with a queue, shuffle, repeat, seeking and volume. The queue and
   your place in it come back after a restart.
+- **Tracks, liked songs and playlists.** Likes and playlists are kept on your
+  computer; they are not synced to a server.
 - **Now-playing page** with the queue, lyrics, or the player alone.
 - **Lyrics** from files beside local tracks (`.lrc`, `.txt`), embedded tags,
   or your server. Timed lyrics follow the song, and clicking a line seeks to it.
-  Chinese, Japanese and Korean lines can show a Latin-script reading.
+  Chinese, Japanese and Korean lines can show a Latin-script reading, and
+  Japanese kanji can carry furigana.
 - **Visualiser** in seven styles, fullscreen.
 - **Colour** taken from the playing album's cover, or from a palette, with
   light, dark and true-black themes.

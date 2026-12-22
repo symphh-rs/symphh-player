@@ -132,6 +132,8 @@ pub struct Settings {
     pub lyrics_size: LyricsSize,
     /// Show a Latin-script reading under Chinese, Japanese and Korean lyrics.
     pub romanize_lyrics: bool,
+    /// Print the hiragana reading above kanji in Japanese lyrics.
+    pub furigana: bool,
     /// Draw the played part of the seek bar as a wave.
     pub wavy_seek: bool,
     /// Show albums as a grid (otherwise a list).
@@ -150,6 +152,7 @@ impl Default for Settings {
             visualizer: Visualizer::Bars,
             lyrics_size: LyricsSize::Medium,
             romanize_lyrics: true,
+            furigana: true,
             wavy_seek: true,
             albums_grid: true,
         }
@@ -199,6 +202,41 @@ pub fn save_session(session: &Session) -> Result<()> {
     let path = config_dir()?.join("session.json");
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string(session)?).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+/// A user-made list of tracks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub tracks: Vec<crate::library::TrackKey>,
+}
+
+/// Liked songs and playlists. Kept on this computer, not on any server.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Collections {
+    /// Newest like last.
+    pub liked: Vec<crate::library::TrackKey>,
+    pub playlists: Vec<Playlist>,
+}
+
+pub fn load_collections() -> Result<Collections> {
+    let path = config_dir()?.join("collections.json");
+    if !path.exists() {
+        return Ok(Collections::default());
+    }
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+pub fn save_collections(collections: &Collections) -> Result<()> {
+    let path = config_dir()?.join("collections.json");
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(collections)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
@@ -255,6 +293,19 @@ mod tests {
         assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
         let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn collections_round_trip_as_json() {
+        use crate::library::{Locator, TrackKey};
+        let key = |id: &str| TrackKey { source_id: "s".into(), locator: Locator::Subsonic(id.into()) };
+        let collections = Collections {
+            liked: vec![key("a")],
+            playlists: vec![Playlist { id: "p1".into(), name: "Road trip".into(), tracks: vec![key("a"), key("b")] }],
+        };
+        let json = serde_json::to_string(&collections).unwrap();
+        assert_eq!(serde_json::from_str::<Collections>(&json).unwrap(), collections);
+        assert_eq!(serde_json::from_str::<Collections>("{}").unwrap(), Collections::default());
     }
 
     #[test]
