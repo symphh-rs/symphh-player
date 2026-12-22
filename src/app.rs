@@ -286,10 +286,13 @@ impl View {
 /// Where the translation of the current lyrics stands.
 #[derive(Clone, Copy, PartialEq)]
 enum TranslationState {
-    /// Not wanted, or not needed (English lyrics).
+    /// Not asked for (yet).
     None,
     Working,
+    /// A machine translation is showing.
     Done,
+    /// Real English lyrics for the song are showing.
+    DoneFromLyrics,
     /// The service's free daily allowance ran out part-way.
     CutShort,
     Failed,
@@ -382,6 +385,8 @@ pub struct Shell {
     /// "autodetect", ...), and where their translation stands.
     lyric_language: Option<&'static str>,
     translation: TranslationState,
+    /// Whether a fetched translation is showing (the button hides it).
+    show_translation: bool,
     /// For Japanese lines with kanji: the line split up with furigana.
     lyric_ruby: Vec<Option<Vec<crate::romanize::Ruby>>>,
     lyrics_scroll: ScrollHandle,
@@ -549,6 +554,7 @@ impl Shell {
             lyric_translations: Vec::new(),
             lyric_language: None,
             translation: TranslationState::None,
+            show_translation: true,
             lyrics_scroll: ScrollHandle::new(),
             lyric_line: None,
             lyric_target: None,
@@ -967,23 +973,29 @@ impl Shell {
         }
     }
 
-    /// Translate the loaded lyrics to English in the background, if they are
-    /// in another language and translation is switched on.
-    fn translate_lyrics(&mut self, cx: &mut Context<Self>) {
-        let (Lyrics::Ready(lines), Some(language), true) =
-            (&self.lyrics, self.lyric_language, self.settings.translate_lyrics)
-        else {
-            self.translation = TranslationState::None;
-            self.lyric_translations.clear();
-            return;
-        };
-        if self.translation != TranslationState::None {
+    /// The Translate button: fetch English for the loaded lyrics, or hide
+    /// and show it again once it is there.
+    fn toggle_translation(&mut self, cx: &mut Context<Self>) {
+        if self.translation == TranslationState::Working {
             return;
         }
+        if !self.lyric_translations.is_empty() {
+            self.show_translation = !self.show_translation;
+            self.lyric_line = None;
+            cx.notify();
+            return;
+        }
+        let (Lyrics::Ready(lines), Some(language), Some(track)) =
+            (&self.lyrics, self.lyric_language, self.current().cloned())
+        else {
+            return;
+        };
         self.translation = TranslationState::Working;
-        let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+        self.show_translation = true;
+        cx.notify();
+        let lines = lines.clone();
         let generation = self.generation;
-        let task = cx.background_executor().spawn(async move { sources::translate::translate(&texts, language) });
+        let task = cx.background_executor().spawn(async move { sources::english(&track, &lines, language) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -991,11 +1003,15 @@ impl Shell {
                     return;
                 }
                 match result {
-                    Ok(translation) => {
-                        this.translation =
-                            if translation.cut_short { TranslationState::CutShort } else { TranslationState::Done };
+                    Ok(translation) if translation.lines.iter().any(Option::is_some) || translation.cut_short => {
+                        this.translation = match (translation.cut_short, translation.from_lyrics) {
+                            (true, _) => TranslationState::CutShort,
+                            (false, true) => TranslationState::DoneFromLyrics,
+                            (false, false) => TranslationState::Done,
+                        };
                         this.lyric_translations = translation.lines;
                     }
+                    Ok(_) => this.translation = TranslationState::Failed,
                     Err(err) => {
                         log::warn!("translation: {err:#}");
                         this.translation = TranslationState::Failed;
@@ -1049,7 +1065,6 @@ impl Shell {
                 this.lyric_ruby = ruby;
                 this.lyric_language = language;
                 this.lyrics = if lines.is_empty() { Lyrics::Missing } else { Lyrics::Ready(lines) };
-                this.translate_lyrics(cx);
                 cx.notify();
             })
             .ok();
@@ -2372,6 +2387,7 @@ impl Shell {
                     panel_frame(
                         "Queue",
                         format!("{} of {}", self.position + 1, plural(self.queue.len(), "track")),
+                        None,
                         p,
                     )
                     .child(scrolling_list(queue, &self.queue_scroll)),
@@ -2387,6 +2403,7 @@ impl Shell {
                         let size = self.settings.lyrics_size.px();
                         let readings = self.settings.romanize_lyrics;
                         let furigana = self.settings.furigana;
+                        let showing = self.show_translation;
                         let rows: Vec<_> = lines
                             .iter()
                             .enumerate()
@@ -2462,7 +2479,9 @@ impl Shell {
                                                 .child(reading),
                                         )
                                     })
-                                    .when_some(self.lyric_translations.get(i).cloned().flatten(), |d, english| {
+                                    .when_some(
+                                        self.lyric_translations.get(i).cloned().flatten().filter(|_| showing),
+                                        |d, english| {
                                         d.child(
                                             div()
                                                 .text_size(px(size * 0.7))
@@ -2471,19 +2490,21 @@ impl Shell {
                                                 .italic()
                                                 .child(english),
                                         )
-                                    })
+                                    },
+                                    )
                             })
                             .collect();
                         // Room above and below so the first and last lines can sit mid-view.
                         let edge = if timed { px(self.pane.1 * 0.3) } else { px(8.) };
                         (
                             match (self.translation, timed) {
-                                (TranslationState::Working, _) => "Translating…",
-                                (TranslationState::Done, _) => "Translated by MyMemory",
+                                (TranslationState::Working, _) => "Looking for English…",
+                                (TranslationState::Done, _) => "Machine translation by MyMemory",
+                                (TranslationState::DoneFromLyrics, _) => "English lyrics from LRCLIB",
                                 (TranslationState::CutShort, _) => {
                                     "Partly translated: today's free translation allowance ran out"
                                 }
-                                (TranslationState::Failed, _) => "Translation is unavailable right now",
+                                (TranslationState::Failed, _) => "No English found, and translation is unavailable",
                                 (TranslationState::None, true) => "Timed to the music",
                                 (TranslationState::None, false) => "Not timed",
                             },
@@ -2530,7 +2551,24 @@ impl Shell {
                         div().into_any_element(),
                     ),
                 };
-                Some(panel_frame("Lyrics", detail.to_string(), p).child(body))
+                // Offered only for lyrics that are not already English.
+                let translate = (matches!(self.lyrics, Lyrics::Ready(_)) && self.lyric_language.is_some()).then(|| {
+                    let working = self.translation == TranslationState::Working;
+                    let label = match (working, self.lyric_translations.is_empty(), self.show_translation) {
+                        (true, _, _) => "Looking for English…",
+                        (false, true, _) => "Translate to English",
+                        (false, false, true) => "Hide English",
+                        (false, false, false) => "Show English",
+                    };
+                    Button::new("translate-lyrics")
+                        .outline()
+                        .rounded(ButtonRounded::Size(px(20.)))
+                        .label(label)
+                        .disabled(working)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_translation(cx)))
+                        .into_any_element()
+                });
+                Some(panel_frame("Lyrics", detail.to_string(), translate, p).child(body))
             }
         };
 
@@ -3103,23 +3141,6 @@ impl Shell {
                                 cx.notify();
                             }),
                         ),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Translate to English",
-                        "Shows a translation under lyrics in other languages, from mymemory.translated.net. \
-                         Sends the lyric lines; about three songs a day are free, and each is fetched once.",
-                        Switch::new("translate")
-                            .checked(self.settings.translate_lyrics)
-                            .accessibility_label("Translate lyrics to English")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.translate_lyrics = *on;
-                                this.save_settings();
-                                this.translation = TranslationState::None;
-                                this.translate_lyrics(cx);
-                                this.lyric_line = None;
-                                cx.notify();
-                            })),
                         p,
                     ))
                     .child(setting_row(
@@ -4572,16 +4593,26 @@ fn paint_visualizer(
     }
 }
 
-/// The frame of the panel beside the player: a title, a detail line, then content.
-fn panel_frame(title: &'static str, detail: String, p: Palette) -> Div {
+/// The frame of the panel beside the player: a title and a detail line,
+/// with an optional control to their right, then content.
+fn panel_frame(title: &'static str, detail: String, action: Option<AnyElement>, p: Palette) -> Div {
     v_flex().flex_1().min_w_0().h_full().pb_3().pr_1().child(
-        v_flex()
+        h_flex()
             .flex_none()
             .px_8()
             .pb_4()
-            .gap_1()
-            .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
-            .child(div().text_sm().text_color(p.on_surface_variant).child(detail)),
+            .gap_4()
+            .items_center()
+            .justify_between()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(div().text_sm().text_color(p.on_surface_variant).truncate().child(detail)),
+            )
+            .children(action),
     )
 }
 

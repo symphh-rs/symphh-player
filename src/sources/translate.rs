@@ -22,6 +22,10 @@ const MAX_BYTES: usize = 480;
 pub struct Translation {
     /// One entry per lyric line; `None` where there is nothing to show.
     pub lines: Vec<Option<String>>,
+    /// True when these are real English lyrics for the song (from LRCLIB),
+    /// false when they are a machine translation.
+    #[serde(default)]
+    pub from_lyrics: bool,
     /// The day's free allowance ran out before every line was done.
     pub cut_short: bool,
 }
@@ -162,6 +166,7 @@ pub fn translate(lines: &[String], from: &str) -> Result<Translation> {
     }
     let result = Translation {
         lines: lines.iter().map(|l| known.get(l.trim()).cloned().flatten()).collect(),
+        from_lyrics: false,
         cut_short,
     };
     // Only a complete translation is kept, so a cut-short one is retried another day.

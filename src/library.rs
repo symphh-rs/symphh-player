@@ -250,6 +250,48 @@ fn parse_stamp(tag: &str) -> Option<f32> {
     Some(total)
 }
 
+/// Match an English version of some lyrics to the original, line by line.
+/// Timed lyrics are paired by timestamp (within 1.5 s); untimed ones by
+/// position when both have the same number of sung lines. `None` when they
+/// don't line up well enough to show one under the other.
+pub fn align(original: &[LyricLine], english: &[LyricLine]) -> Option<Vec<Option<String>>> {
+    let sung = |lines: &[LyricLine]| lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+    let wanted = sung(original);
+    if wanted == 0 {
+        return None;
+    }
+    let timed = |lines: &[LyricLine]| lines.iter().any(|l| l.at.is_some());
+    let out: Vec<Option<String>> = if timed(original) && timed(english) {
+        original
+            .iter()
+            .map(|line| {
+                let at = line.at?;
+                if line.text.trim().is_empty() {
+                    return None;
+                }
+                english
+                    .iter()
+                    .filter(|e| !e.text.trim().is_empty())
+                    .filter_map(|e| Some(((e.at? - at).abs(), e)))
+                    .filter(|(gap, _)| *gap <= 1.5)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, e)| e.text.clone())
+            })
+            .collect()
+    } else if sung(english) == wanted {
+        let mut next = english.iter().filter(|l| !l.text.trim().is_empty());
+        original
+            .iter()
+            .map(|line| if line.text.trim().is_empty() { None } else { next.next().map(|e| e.text.clone()) })
+            .collect()
+    } else {
+        return None;
+    };
+    // Good enough only if nearly every sung line found its partner.
+    let matched = out.iter().filter(|l| l.is_some()).count();
+    (matched * 10 >= wanted * 8).then_some(out)
+}
+
 /// Index of the line being sung at `position` seconds, for timed lyrics.
 pub fn current_lyric(lines: &[LyricLine], position: f32) -> Option<usize> {
     lines.iter().rposition(|l| l.at.is_some_and(|at| at <= position))
@@ -335,6 +377,23 @@ mod tests {
         assert_eq!(got, [(None, "Line one"), (None, ""), (None, "[Chorus]"), (None, "Line two")]);
         assert_eq!(current_lyric(&plain, 10.), None);
         assert!(parse_lyrics("").is_empty());
+    }
+
+    #[test]
+    fn aligns_english_versions() {
+        let line = |at: Option<f32>, text: &str| LyricLine { at, text: text.into() };
+        let original = [line(Some(1.), "uno"), line(Some(5.), "dos"), line(Some(9.), "tres")];
+        let english = [line(Some(1.2), "one"), line(Some(4.8), "two"), line(Some(9.9), "three")];
+        let texts = |v: Option<Vec<Option<String>>>| v.map(|v| v.into_iter().map(|l| l.unwrap_or_default()).collect::<Vec<_>>());
+        assert_eq!(texts(align(&original, &english)).unwrap(), ["one", "two", "three"]);
+        // Too few lines land near a timestamp: not the same arrangement.
+        let off = [line(Some(30.), "x"), line(Some(40.), "y"), line(Some(1.), "one")];
+        assert_eq!(align(&original, &off), None);
+        // Untimed: same number of sung lines pairs up in order, blanks stay blank.
+        let plain = [line(None, "uno"), line(None, ""), line(None, "dos")];
+        let plain_en = [line(None, "one"), line(None, "two")];
+        assert_eq!(align(&plain, &plain_en).unwrap(), [Some("one".to_string()), None, Some("two".to_string())]);
+        assert_eq!(align(&plain, &[line(None, "only one")]), None);
     }
 
     #[test]

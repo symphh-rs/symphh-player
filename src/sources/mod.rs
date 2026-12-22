@@ -94,6 +94,28 @@ pub fn lyrics(source: &SourceConfig, track: &Track, online: bool) -> Result<Opti
     Ok(lrclib::lyrics(&track.title, artist, &track.album, track.secs))
 }
 
+/// English for a track's lyrics, asked for by the user. First an English
+/// version of the song's lyrics by name (LRCLIB), when one lines up with the
+/// original; otherwise a machine translation (MyMemory).
+pub fn english(
+    track: &Track,
+    original: &[crate::library::LyricLine],
+    language: &str,
+) -> Result<translate::Translation> {
+    let texts: Vec<String> = original.iter().map(|l| l.text.clone()).collect();
+    // A translation done before costs nothing; use it without looking further.
+    if let Some(done) = translate::cached(&texts, language) {
+        return Ok(done);
+    }
+    let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
+    for version in lrclib::english_versions(&track.title, artist, track.secs) {
+        if let Some(lines) = crate::library::align(original, &crate::library::parse_lyrics(&version)) {
+            return Ok(translate::Translation { lines, from_lyrics: true, cut_short: false });
+        }
+    }
+    translate::translate(&texts, language)
+}
+
 /// Download covers `(server cover id, destination)` for a remote source.
 /// Failures are logged and skipped: a missing cover is not an error.
 pub fn fetch_covers(source: &SourceConfig, covers: &[(String, PathBuf)]) -> Result<()> {

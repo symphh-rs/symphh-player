@@ -27,8 +27,8 @@ builds are untested.
 - **Lyrics** from files beside local tracks (`.lrc`, `.txt`), embedded tags,
   or your server. Timed lyrics follow the song, and clicking a line seeks to it.
   Chinese, Japanese and Korean lines can show a Latin-script reading, and
-  Japanese kanji can carry furigana. Lyrics in other languages can show an
-  English translation under each line.
+  Japanese kanji can carry furigana. For lyrics in other languages, a
+  Translate button adds English under each line.
 - **Visualiser** in seven styles, fullscreen.
 - **Colour** taken from the playing album's cover, or from a palette, with
   light, dark and true-black themes.
@@ -60,10 +60,9 @@ Open **Sources** and choose **Add folder** or **Add server**.
 
 ## Things that go online
 
-Besides your own servers, symphh can contact these outside services. Each has
-a switch in Settings, and all are on by default.
+Besides your own servers, symphh can contact these outside services.
 
-With **Library → Fetch missing lyrics and covers**:
+With **Settings → Library → Fetch missing lyrics and covers** (on by default):
 
 - [lrclib.net](https://lrclib.net) for lyrics, sending a track's title,
   artist, album and length.
@@ -71,11 +70,14 @@ With **Library → Fetch missing lyrics and covers**:
   [Cover Art Archive](https://coverartarchive.org) for album covers, sending
   an album's artist and title.
 
-With **Lyrics → Translate to English**:
+Only when you press **Translate to English** on the lyrics panel:
 
-- [MyMemory](https://mymemory.translated.net) for translations, sending the
-  lyric lines of songs that are not in English. Each song is sent once and
-  cached; the free allowance is about 5,000 characters a day.
+- [lrclib.net](https://lrclib.net) is searched by title and artist for an
+  English version of the song's lyrics.
+- If none lines up with the original,
+  [MyMemory](https://mymemory.translated.net) machine-translates the lyric
+  lines. Each song is sent once and cached; the free allowance is about
+  5,000 characters a day.
 
 ## Where things are kept
 

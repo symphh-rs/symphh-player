@@ -80,6 +80,38 @@ pub fn lyrics(title: &str, artist: &str, album: &str, secs: u32) -> Option<Strin
     pick(entries, secs)
 }
 
+/// English-language lyrics for a track, if the database has a version of it
+/// in English with about the same length. Returns candidates, best first.
+pub fn english_versions(title: &str, artist: &str, secs: u32) -> Vec<String> {
+    if title.trim().is_empty() {
+        return Vec::new();
+    }
+    let search = format!("{BASE}/search?track_name={}&artist_name={}", encode(title), encode(artist));
+    let Some(body) = get(&search) else { return Vec::new() };
+    english_among(&body, secs)
+}
+
+/// The English entries in a search reply, timed ones first.
+fn english_among(body: &str, secs: u32) -> Vec<String> {
+    let Ok(entries) = serde_json::from_str::<Vec<Entry>>(body) else { return Vec::new() };
+    let mut found: Vec<(bool, String)> = entries
+        .into_iter()
+        .filter(|e| secs == 0 || e.duration.is_none_or(|d| (d - secs as f32).abs() <= 5.))
+        .filter_map(|e| {
+            let timed = e.synced_lyrics.is_some();
+            Some((timed, e.text()?))
+        })
+        .filter(|(_, text)| {
+            let lines: Vec<String> =
+                crate::library::parse_lyrics(text).into_iter().map(|l| l.text).filter(|t| !t.is_empty()).collect();
+            // English means the language check finds nothing to translate.
+            lines.len() >= 4 && super::translate::source_language(&lines, false).is_none()
+        })
+        .collect();
+    found.sort_by_key(|(timed, _)| !timed);
+    found.into_iter().map(|(_, text)| text).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +134,21 @@ mod tests {
             serde_json::from_str(r#"[{"duration": 400, "plainLyrics": "long live version"}]"#).unwrap();
         assert_eq!(pick(entries, 200), None);
         assert_eq!(pick(Vec::new(), 200), None);
+    }
+
+    #[test]
+    fn finds_only_english_versions_of_the_right_length() {
+        let english = "I walk alone tonight\\nAnd you are in my mind\\nWe never said goodbye\\nSo I will wait for you";
+        let finnish = "Olin kurja kulkemassa\\nVillinä vaeltamassa\\nNäin mä pahan painajaisen\\nVellon vanhan vainajaisen";
+        let body = format!(
+            r#"[{{"duration":154,"plainLyrics":"{finnish}"}},
+                {{"duration":155,"plainLyrics":"{english}"}},
+                {{"duration":300,"plainLyrics":"{english}"}}]"#
+        );
+        let found = english_among(&body, 154);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].starts_with("I walk alone"));
+        assert!(english_among("oops", 154).is_empty());
     }
 
     #[test]
