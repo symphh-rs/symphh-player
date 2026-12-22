@@ -134,6 +134,8 @@ pub struct Settings {
     pub romanize_lyrics: bool,
     /// Print the hiragana reading above kanji in Japanese lyrics.
     pub furigana: bool,
+    /// Show an English translation under lyrics in other languages.
+    pub translate_lyrics: bool,
     /// Draw the played part of the seek bar as a wave.
     pub wavy_seek: bool,
     /// Show albums as a grid (otherwise a list).
@@ -153,6 +155,7 @@ impl Default for Settings {
             lyrics_size: LyricsSize::Medium,
             romanize_lyrics: true,
             furigana: true,
+            translate_lyrics: true,
             wavy_seek: true,
             albums_grid: true,
         }

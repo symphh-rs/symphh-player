@@ -74,12 +74,74 @@ fn hex(c: Rgb) -> u32 {
     (c.red as u32) << 16 | (c.green as u32) << 8 | c.blue as u32
 }
 
+type Scheme = material_colors::scheme::Scheme;
+
 struct State {
     source: u32,
     style: ColorStyle,
     black: bool,
+    /// The (light, dark) schemes on screen right now.
+    shown: (Scheme, Scheme),
+    /// A colour change in progress: where it started, where it is going, and when it began.
+    fade: Option<((Scheme, Scheme), (Scheme, Scheme), std::time::Instant)>,
     light: Palette,
     dark: Palette,
+}
+
+/// How long a colour scheme change takes to fade in.
+const FADE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// `from` moved `t` (0..=1) of the way to `to`, for every colour role we use.
+fn mix(from: &Scheme, to: &Scheme, t: f32) -> Scheme {
+    let channel = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    let blend = |a: Rgb, b: Rgb| Rgb::new(channel(a.red, b.red), channel(a.green, b.green), channel(a.blue, b.blue));
+    let mut out = *to;
+    out.primary = blend(from.primary, to.primary);
+    out.on_primary = blend(from.on_primary, to.on_primary);
+    out.secondary_container = blend(from.secondary_container, to.secondary_container);
+    out.on_secondary_container = blend(from.on_secondary_container, to.on_secondary_container);
+    out.surface = blend(from.surface, to.surface);
+    out.surface_container_low = blend(from.surface_container_low, to.surface_container_low);
+    out.surface_container = blend(from.surface_container, to.surface_container);
+    out.surface_container_high = blend(from.surface_container_high, to.surface_container_high);
+    out.surface_container_highest = blend(from.surface_container_highest, to.surface_container_highest);
+    out.on_surface = blend(from.on_surface, to.on_surface);
+    out.on_surface_variant = blend(from.on_surface_variant, to.on_surface_variant);
+    out.outline = blend(from.outline, to.outline);
+    out.outline_variant = blend(from.outline_variant, to.outline_variant);
+    out.error = blend(from.error, to.error);
+    out.on_error = blend(from.on_error, to.on_error);
+    out
+}
+
+/// Put a (light, dark) pair of schemes on screen: our palette and the stock components' theme.
+fn show(light: Scheme, dark: Scheme, cx: &mut App) {
+    if cx.has_global::<State>() {
+        let state = cx.global_mut::<State>();
+        state.shown = (light, dark);
+        state.light = Palette::from(&light);
+        state.dark = Palette::from(&dark);
+    }
+    let light = Rc::new(theme_config("symphh Light", "light", &light));
+    let dark = Rc::new(theme_config("symphh Dark", "dark", &dark));
+    let theme = Theme::global_mut(cx);
+    theme.light_theme = light;
+    theme.dark_theme = dark;
+    let mode = theme.mode;
+    Theme::change(mode, None, cx);
+}
+
+/// Advance a colour fade by one frame. Returns true while more frames are needed.
+pub fn animate(cx: &mut App) -> bool {
+    let Some((from, to, started)) = cx.try_global::<State>().and_then(|s| s.fade) else { return false };
+    let t = (started.elapsed().as_secs_f32() / FADE.as_secs_f32()).min(1.);
+    // Ease in and out, so the change starts and lands gently.
+    let eased = t * t * (3. - 2. * t);
+    show(mix(&from.0, &to.0, eased), mix(&from.1, &to.1, eased), cx);
+    if t >= 1. {
+        cx.global_mut::<State>().fade = None;
+    }
+    t < 1.
 }
 
 impl Global for State {}
@@ -172,12 +234,28 @@ pub fn set_source(source: u32, style: ColorStyle, choice: ThemeChoice, window: O
             dark.surface_container_high = Rgb::new(22, 22, 22);
             dark.surface_container_highest = Rgb::new(30, 30, 30);
         }
-        cx.set_global(State { source, style, black, light: Palette::from(&light), dark: Palette::from(&dark) });
-        let light = Rc::new(theme_config("symphh Light", "light", &light));
-        let dark = Rc::new(theme_config("symphh Dark", "dark", &dark));
-        let theme = Theme::global_mut(cx);
-        theme.light_theme = light;
-        theme.dark_theme = dark;
+        match cx.try_global::<State>().map(|s| s.shown) {
+            // Something is already on screen: fade from it to the new colours.
+            Some(shown) => {
+                let state = cx.global_mut::<State>();
+                (state.source, state.style, state.black) = (source, style, black);
+                state.fade = Some((shown, (light, dark), std::time::Instant::now()));
+                cx.refresh_windows();
+            }
+            // First colours of the session: nothing to fade from.
+            None => {
+                cx.set_global(State {
+                    source,
+                    style,
+                    black,
+                    shown: (light, dark),
+                    fade: None,
+                    light: Palette::from(&light),
+                    dark: Palette::from(&dark),
+                });
+                show(light, dark, cx);
+            }
+        }
     }
     apply_mode(choice, window, cx);
 }

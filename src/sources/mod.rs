@@ -7,6 +7,7 @@ pub mod coverart;
 pub mod local;
 pub mod lrclib;
 pub mod subsonic;
+pub mod translate;
 
 use std::path::{Path, PathBuf};
 

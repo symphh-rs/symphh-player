@@ -1,0 +1,212 @@
+//! English translations of lyrics, from MyMemory (mymemory.translated.net),
+//! a free translation service that needs no account.
+//!
+//! The free allowance is about 5,000 characters a day, so every translation
+//! is cached on disk and a song is only ever sent once. Lyrics that already
+//! look English are not sent at all.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use serde::Deserialize;
+
+use super::subsonic::encode;
+
+/// The service takes at most 500 bytes of text per request.
+const MAX_BYTES: usize = 480;
+
+/// What came back for a set of lyric lines.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+pub struct Translation {
+    /// One entry per lyric line; `None` where there is nothing to show.
+    pub lines: Vec<Option<String>>,
+    /// The day's free allowance ran out before every line was done.
+    pub cut_short: bool,
+}
+
+/// Common English words; a lyric made mostly of these is English.
+const ENGLISH: [&str; 60] = [
+    "the", "and", "you", "i", "to", "a", "me", "my", "in", "of", "it", "is", "that", "on", "for", "your", "we", "be",
+    "all", "with", "this", "but", "so", "no", "don't", "i'm", "what", "when", "can", "are", "was", "just", "like",
+    "love", "know", "never", "now", "up", "out", "do", "if", "they", "have", "one", "not", "oh", "will", "there", "down",
+    "from", "time", "want", "got", "it's", "she", "he", "her", "say", "go", "see",
+];
+
+/// The source language to translate from, or `None` when the lyrics are
+/// already English (or empty). `japanese` is from `romanize::looks_japanese`.
+pub fn source_language(lines: &[String], japanese: bool) -> Option<&'static str> {
+    let text = lines.join(" ");
+    let letters = text.chars().filter(|c| c.is_alphabetic()).count();
+    if letters == 0 {
+        return None;
+    }
+    let count = |test: fn(char) -> bool| text.chars().filter(|c| test(*c)).count();
+    let hangul = count(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+    let han = count(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let kana = count(|c| ('\u{3041}'..='\u{30FA}').contains(&c));
+    if hangul * 4 > letters {
+        return Some("ko");
+    }
+    if japanese && (kana + han) * 4 > letters {
+        return Some("ja");
+    }
+    if han * 4 > letters {
+        return Some("zh-CN");
+    }
+    // Any other script that is not Latin (Cyrillic, Arabic, Thai, ...).
+    let latin = text.chars().filter(|c| c.is_alphabetic() && (*c as u32) < 0x250).count();
+    if latin * 2 < letters {
+        return Some("autodetect");
+    }
+    // Latin script: English if enough of its words are common English ones.
+    let words: Vec<String> = text
+        .split(|c: char| !(c.is_alphabetic() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.len() < 4 {
+        return None;
+    }
+    let english = words.iter().filter(|w| ENGLISH.contains(&w.as_str())).count();
+    (english * 100 / words.len() < 22).then_some("autodetect")
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    #[serde(rename = "responseData")]
+    data: ReplyData,
+    #[serde(rename = "quotaFinished", default)]
+    quota_finished: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ReplyData {
+    #[serde(rename = "translatedText", default)]
+    text: Option<String>,
+}
+
+/// One reply's outcome.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Text(String),
+    /// Today's free allowance is used up.
+    OutOfQuota,
+    Nothing,
+}
+
+fn read_reply(body: &str) -> Outcome {
+    let Ok(reply) = serde_json::from_str::<Reply>(body) else { return Outcome::Nothing };
+    let text = reply.data.text.unwrap_or_default();
+    if reply.quota_finished == Some(true) || text.to_uppercase().contains("MYMEMORY WARNING") {
+        return Outcome::OutOfQuota;
+    }
+    // The service HTML-escapes a few characters.
+    let text = text.replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&").replace("&gt;", ">").replace("&lt;", "<");
+    let text = text.trim().to_string();
+    if text.is_empty() { Outcome::Nothing } else { Outcome::Text(text) }
+}
+
+fn cache_file(lines: &[String], from: &str) -> Result<PathBuf> {
+    let dir = crate::config::cache_dir()?.join("translations");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir.join(format!("{:x}.json", md5::compute(format!("{from}\n{}", lines.join("\n"))))))
+}
+
+/// A complete translation from the cache, if these lyrics were done before.
+pub fn cached(lines: &[String], from: &str) -> Option<Translation> {
+    let text = std::fs::read_to_string(cache_file(lines, from).ok()?).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Translate lyric lines to English. Blocking. Each distinct line is sent
+/// once (choruses repeat), and a complete result is cached.
+pub fn translate(lines: &[String], from: &str) -> Result<Translation> {
+    if let Some(done) = cached(lines, from) {
+        return Ok(done);
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .user_agent(concat!("symphh/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let mut known: HashMap<String, Option<String>> = HashMap::new();
+    let mut cut_short = false;
+    for line in lines {
+        let text = line.trim();
+        // Nothing to translate in blank lines or lines without letters.
+        if text.is_empty() || !text.chars().any(char::is_alphabetic) || known.contains_key(text) {
+            continue;
+        }
+        if cut_short || text.len() > MAX_BYTES {
+            continue;
+        }
+        let url = format!(
+            "https://api.mymemory.translated.net/get?q={}&langpair={}%7Cen",
+            encode(text),
+            encode(from)
+        );
+        let body = agent.get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_string().ok());
+        match body.as_deref().map(read_reply) {
+            Some(Outcome::Text(translated)) => {
+                // A line that comes back unchanged was not in another language.
+                let same = translated.eq_ignore_ascii_case(text);
+                known.insert(text.to_string(), (!same).then_some(translated));
+            }
+            Some(Outcome::OutOfQuota) => cut_short = true,
+            Some(Outcome::Nothing) | None => {
+                known.insert(text.to_string(), None);
+            }
+        }
+    }
+    let result = Translation {
+        lines: lines.iter().map(|l| known.get(l.trim()).cloned().flatten()).collect(),
+        cut_short,
+    };
+    // Only a complete translation is kept, so a cut-short one is retried another day.
+    if !cut_short && result.lines.iter().any(Option::is_some) {
+        if let Ok(path) = cache_file(lines, from) {
+            let _ = std::fs::write(path, serde_json::to_string(&result)?);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lang(lines: &[&str], japanese: bool) -> Option<&'static str> {
+        source_language(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>(), japanese)
+    }
+
+    #[test]
+    fn english_is_left_alone() {
+        assert_eq!(lang(&["I don't know what you want from me", "Hold on, we're going home tonight"], false), None);
+        assert_eq!(lang(&["", "♪"], false), None);
+        assert_eq!(lang(&["la la"], false), None);
+    }
+
+    #[test]
+    fn other_languages_are_recognised() {
+        assert_eq!(lang(&["君の名は", "東京へ行った"], true), Some("ja"));
+        assert_eq!(lang(&["사랑해 정말로", "별이 빛나는 밤"], false), Some("ko"));
+        assert_eq!(lang(&["月亮代表我的心"], false), Some("zh-CN"));
+        assert_eq!(lang(&["Я тебя люблю, моя дорогая"], false), Some("autodetect"));
+        assert_eq!(lang(&["Quiero bailar contigo esta noche", "Bajo la luna llena del verano"], false), Some("autodetect"));
+        assert_eq!(lang(&["Je ne regrette rien, ni le bien ni le mal"], false), Some("autodetect"));
+    }
+
+    #[test]
+    fn reads_replies() {
+        let ok = r#"{"responseData":{"translatedText":"Your name &amp; mine, it&#39;s"},"quotaFinished":false,"responseStatus":200}"#;
+        assert_eq!(read_reply(ok), Outcome::Text("Your name & mine, it's".into()));
+        let warn = r#"{"responseData":{"translatedText":"MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY."},"responseStatus":429}"#;
+        assert_eq!(read_reply(warn), Outcome::OutOfQuota);
+        let done = r#"{"responseData":{"translatedText":"x"},"quotaFinished":true}"#;
+        assert_eq!(read_reply(done), Outcome::OutOfQuota);
+        assert_eq!(read_reply("<html>"), Outcome::Nothing);
+        assert_eq!(read_reply(r#"{"responseData":{"translatedText":null}}"#), Outcome::Nothing);
+    }
+}

@@ -27,7 +27,8 @@ builds are untested.
 - **Lyrics** from files beside local tracks (`.lrc`, `.txt`), embedded tags,
   or your server. Timed lyrics follow the song, and clicking a line seeks to it.
   Chinese, Japanese and Korean lines can show a Latin-script reading, and
-  Japanese kanji can carry furigana.
+  Japanese kanji can carry furigana. Lyrics in other languages can show an
+  English translation under each line.
 - **Visualiser** in seven styles, fullscreen.
 - **Colour** taken from the playing album's cover, or from a palette, with
   light, dark and true-black themes.
@@ -59,14 +60,22 @@ Open **Sources** and choose **Add folder** or **Add server**.
 
 ## Things that go online
 
-Besides your own servers, symphh contacts two outside services, and only when
-**Settings → Library → Fetch missing lyrics and covers** is on (the default):
+Besides your own servers, symphh can contact these outside services. Each has
+a switch in Settings, and all are on by default.
+
+With **Library → Fetch missing lyrics and covers**:
 
 - [lrclib.net](https://lrclib.net) for lyrics, sending a track's title,
   artist, album and length.
 - [MusicBrainz](https://musicbrainz.org) and the
   [Cover Art Archive](https://coverartarchive.org) for album covers, sending
   an album's artist and title.
+
+With **Lyrics → Translate to English**:
+
+- [MyMemory](https://mymemory.translated.net) for translations, sending the
+  lyric lines of songs that are not in English. Each song is sent once and
+  cached; the free allowance is about 5,000 characters a day.
 
 ## Where things are kept
 
