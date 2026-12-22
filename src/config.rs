@@ -1,0 +1,273 @@
+//! Which sources the user has added. Saved as JSON in the user's config
+//! directory. Secrets are never written here; see `secrets`.
+
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SourceKind {
+    Local { path: PathBuf },
+    Subsonic { url: String, username: String },
+    Jellyfin { url: String, username: String, user_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceConfig {
+    /// Unique, never reused. Also the key for this source's secret.
+    pub id: String,
+    pub kind: SourceKind,
+}
+
+impl SourceConfig {
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            SourceKind::Local { .. } => "Local",
+            SourceKind::Subsonic { .. } => "Subsonic",
+            SourceKind::Jellyfin { .. } => "Jellyfin",
+        }
+    }
+
+    pub fn location(&self) -> String {
+        match &self.kind {
+            SourceKind::Local { path } => path.display().to_string(),
+            SourceKind::Subsonic { url, username } | SourceKind::Jellyfin { url, username, .. } => {
+                format!("{username} @ {url}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+    /// Dark with true-black surfaces, for OLED screens.
+    Black,
+}
+
+/// How the now-playing visualiser draws the music.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visualizer {
+    #[default]
+    Bars,
+    Line,
+    Fill,
+    /// A closed curve around the cover.
+    Ring,
+    /// Separate spokes around the cover.
+    RingBands,
+    AsciiBars,
+    AsciiWave,
+}
+
+/// How strongly the palette colours the app (Material's scheme variants).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorStyle {
+    /// Calm, mostly neutral surfaces. Material's default.
+    #[default]
+    Tonal,
+    Vibrant,
+    Expressive,
+    /// Stays closest to the source colour.
+    Faithful,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricsSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    Huge,
+}
+
+impl LyricsSize {
+    /// Text size in pixels.
+    pub fn px(self) -> f32 {
+        match self {
+            LyricsSize::Small => 16.,
+            LyricsSize::Medium => 20.,
+            LyricsSize::Large => 26.,
+            LyricsSize::Huge => 34.,
+        }
+    }
+}
+
+/// What sits beside the player on the now-playing page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayerPanel {
+    #[default]
+    Queue,
+    Lyrics,
+    Visual,
+    /// Nothing: the player alone, centred.
+    None,
+}
+
+/// The user's preferences. Unknown or missing fields fall back to defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    /// Tint the app from the playing album's cover.
+    pub cover_color: bool,
+    /// Source colour (0xRRGGBB) used when not tinting from a cover.
+    pub palette: u32,
+    pub color_style: ColorStyle,
+    pub player_panel: PlayerPanel,
+    /// Fetch lyrics and album covers online when a track's own source has none.
+    pub auto_fetch: bool,
+    pub visualizer: Visualizer,
+    pub lyrics_size: LyricsSize,
+    /// Show a Latin-script reading under Chinese, Japanese and Korean lyrics.
+    pub romanize_lyrics: bool,
+    /// Draw the played part of the seek bar as a wave.
+    pub wavy_seek: bool,
+    /// Show albums as a grid (otherwise a list).
+    pub albums_grid: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::System,
+            cover_color: true,
+            palette: 0x6750A4,
+            color_style: ColorStyle::Tonal,
+            player_panel: PlayerPanel::Queue,
+            auto_fetch: true,
+            visualizer: Visualizer::Bars,
+            lyrics_size: LyricsSize::Medium,
+            romanize_lyrics: true,
+            wavy_seek: true,
+            albums_grid: true,
+        }
+    }
+}
+
+pub fn load_settings() -> Settings {
+    let Ok(dir) = config_dir() else { return Settings::default() };
+    std::fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(settings: &Settings) -> Result<()> {
+    let path = config_dir()?.join("settings.json");
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(settings)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+/// What was playing, kept between launches.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub queue: Vec<crate::library::Track>,
+    pub position: usize,
+    /// Seconds into the current track.
+    pub elapsed: u32,
+    pub shuffle: bool,
+    pub repeat: bool,
+    /// Volume slider position, 0.0..=1.0.
+    pub volume: Option<f32>,
+}
+
+pub fn load_session() -> Session {
+    let Ok(dir) = config_dir() else { return Session::default() };
+    std::fs::read_to_string(dir.join("session.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_session(session: &Session) -> Result<()> {
+    let path = config_dir()?.join("session.json");
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(session)?).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+pub fn new_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("src-{nanos:x}")
+}
+
+pub fn config_dir() -> Result<PathBuf> {
+    let dir = dirs::config_dir().context("no config directory on this system")?.join("symphh");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+pub fn cache_dir() -> Result<PathBuf> {
+    let dir = dirs::cache_dir().context("no cache directory on this system")?.join("symphh");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+fn sources_file() -> Result<PathBuf> {
+    Ok(config_dir()?.join("sources.json"))
+}
+
+pub fn load_sources() -> Result<Vec<SourceConfig>> {
+    let path = sources_file()?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+pub fn save_sources(sources: &[SourceConfig]) -> Result<()> {
+    let path = sources_file()?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(sources)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_tolerate_missing_and_unknown_fields() {
+        let s: Settings = serde_json::from_str(r#"{"theme":"dark","future":1}"#).unwrap();
+        assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
+        let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(round, s);
+    }
+
+    #[test]
+    fn sources_round_trip_as_json() {
+        let sources = vec![
+            SourceConfig { id: "a".into(), kind: SourceKind::Local { path: "/music".into() } },
+            SourceConfig {
+                id: "b".into(),
+                kind: SourceKind::Subsonic { url: "https://m.example".into(), username: "alice".into() },
+            },
+        ];
+        let json = serde_json::to_string(&sources).unwrap();
+        assert!(json.contains(r#""type":"subsonic""#));
+        assert_eq!(serde_json::from_str::<Vec<SourceConfig>>(&json).unwrap(), sources);
+    }
+}

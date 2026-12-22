@@ -1,0 +1,345 @@
+//! Latin-script pronunciation for Chinese, Japanese and Korean lyric lines,
+//! shown under the original line.
+//!
+//! - Korean: Revised Romanization, syllable by syllable, with the common
+//!   carry-over of a final consonant onto a following vowel.
+//! - Chinese: pinyin with tone marks (the most common reading of each character).
+//! - Japanese: words are split and read with the IPADIC dictionary (so kanji
+//!   get their reading), then written in Hepburn-style romaji.
+
+use pinyin::ToPinyin as _;
+
+fn is_hangul(c: char) -> bool {
+    ('\u{AC00}'..='\u{D7A3}').contains(&c)
+}
+
+fn is_kana(c: char) -> bool {
+    ('\u{3041}'..='\u{3096}').contains(&c) || ('\u{30A1}'..='\u{30FA}').contains(&c) || c == 'ー'
+}
+
+fn is_han(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+}
+
+/// Does any of these lines contain kana? Then Han characters in them are
+/// Japanese kanji, not Chinese.
+pub fn looks_japanese<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
+    lines.into_iter().any(|line| line.chars().any(|c| is_kana(c) && c != 'ー'))
+}
+
+/// The Japanese word splitter, loaded on first use. `None` if the built-in
+/// dictionary fails to load; kana are then still read, kanji are not.
+fn japanese_segmenter() -> Option<&'static lindera::segmenter::Segmenter> {
+    static SEGMENTER: std::sync::OnceLock<Option<lindera::segmenter::Segmenter>> = std::sync::OnceLock::new();
+    SEGMENTER
+        .get_or_init(|| {
+            lindera::dictionary::load_dictionary("embedded://ipadic")
+                .inspect_err(|err| log::warn!("Japanese dictionary: {err}"))
+                .ok()
+                .map(|dictionary| lindera::segmenter::Segmenter::new(lindera::mode::Mode::Normal, dictionary, None))
+        })
+        .as_ref()
+}
+
+/// A Japanese line read word by word with the dictionary.
+fn japanese_line(line: &str) -> Option<String> {
+    let segmenter = japanese_segmenter()?;
+    let mut tokens = segmenter.segment(std::borrow::Cow::Borrowed(line)).ok()?;
+    // Words as (kana reading or literal text, is it Japanese). Endings that
+    // belong to the word before them are appended to it.
+    let mut words: Vec<(String, bool)> = Vec::new();
+    for token in tokens.iter_mut() {
+        let surface = token.surface.to_string();
+        let details: Vec<String> = token.details().iter().map(|d| d.to_string()).collect();
+        let field = |i: usize| details.get(i).map(String::as_str).filter(|d| *d != "*");
+        let japanese = surface.chars().any(|c| is_kana(c) || is_han(c));
+        if !japanese {
+            words.push((surface, false));
+            continue;
+        }
+        let (class, kind) = (field(0).unwrap_or(""), field(1).unwrap_or(""));
+        // Particles written with one kana but said differently.
+        let reading = match (class, surface.as_str()) {
+            ("助詞", "は") => "ワ".to_string(),
+            ("助詞", "へ") => "エ".to_string(),
+            ("助詞", "を") => "オ".to_string(),
+            // IPADIC keeps the reading in its eighth field; unknown words have none.
+            _ => field(7).map(str::to_string).unwrap_or_else(|| surface.clone()),
+        };
+        // Verb endings and the like continue the previous word: 行っ+た, 食べ+て, 好き+です stays apart.
+        let continues = class == "助動詞" && reading != "デス" || kind == "接続助詞" || kind == "接尾" || kind == "非自立";
+        match words.last_mut() {
+            Some((previous, true)) if continues => previous.push_str(&reading),
+            _ => words.push((reading, true)),
+        }
+    }
+    let mut out = String::new();
+    for (word, japanese) in words {
+        if japanese {
+            let chars: Vec<char> = word.chars().collect();
+            // Anything still not kana (a kanji the dictionary did not know) is kept as it is.
+            let mut i = 0;
+            let mut read = String::new();
+            while i < chars.len() {
+                if is_kana(chars[i]) {
+                    let end = (i..chars.len()).find(|&j| !is_kana(chars[j])).unwrap_or(chars.len());
+                    read.push_str(&kana(&chars[i..end]));
+                    i = end;
+                } else {
+                    read.push(chars[i]);
+                    i += 1;
+                }
+            }
+            push_word(&mut out, &read);
+        } else {
+            let literal = word.replace('\u{3000}', " ");
+            if literal.chars().next().is_some_and(|c| c.is_alphanumeric()) {
+                push_word(&mut out, &literal);
+            } else {
+                out.push_str(&literal);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The romanised line, or `None` when there is nothing to romanise.
+/// `japanese` says how to treat Han characters (see `looks_japanese`).
+pub fn romanize(line: &str, japanese: bool) -> Option<String> {
+    if !line.chars().any(|c| is_hangul(c) || is_kana(c) || is_han(c)) {
+        return None;
+    }
+    if japanese && !line.chars().any(is_hangul) {
+        if let Some(out) = japanese_line(line) {
+            let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+            return (out != line.trim() && !out.is_empty()).then_some(out);
+        }
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if is_hangul(c) {
+            let end = (i..chars.len()).find(|&j| !is_hangul(chars[j])).unwrap_or(chars.len());
+            push_word(&mut out, &hangul(&chars[i..end]));
+            i = end;
+        } else if is_kana(c) {
+            let end = (i..chars.len()).find(|&j| !is_kana(chars[j])).unwrap_or(chars.len());
+            push_word(&mut out, &kana(&chars[i..end]));
+            i = end;
+        } else if is_han(c) && !japanese {
+            match c.to_pinyin() {
+                Some(reading) => push_word(&mut out, reading.with_tone()),
+                None => out.push(c),
+            }
+            i += 1;
+        } else {
+            // Latin text, punctuation, spaces and (for Japanese) kanji pass through.
+            if is_han(c) && out.chars().last().is_some_and(|p| p.is_ascii_alphabetic()) {
+                out.push(' ');
+            }
+            let fullwidth_space = c == '\u{3000}';
+            out.push(if fullwidth_space { ' ' } else { c });
+            i += 1;
+        }
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    (out != line.trim() && !out.is_empty()).then_some(out)
+}
+
+/// Append a romanised word, separated from a preceding word by a space.
+fn push_word(out: &mut String, word: &str) {
+    if out.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+        out.push(' ');
+    }
+    out.push_str(word);
+}
+
+const INITIALS: [&str; 19] =
+    ["g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"];
+const MEDIALS: [&str; 21] = [
+    "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu",
+    "ui", "i",
+];
+/// Finals as pronounced at the end of a syllable.
+const FINALS: [&str; 28] = [
+    "", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "l", "l", "l", "p", "l", "m", "p", "p", "t", "t", "ng", "t",
+    "t", "k", "t", "p", "t",
+];
+/// Finals as pronounced when carried onto a following vowel ("" = no carry-over).
+const LINKED: [&str; 28] = [
+    "", "g", "kk", "", "n", "", "", "d", "r", "", "", "", "", "", "", "", "m", "b", "", "s", "ss", "", "j", "ch", "k",
+    "t", "p", "",
+];
+
+/// One run of Hangul syllables.
+fn hangul(run: &[char]) -> String {
+    let parts: Vec<(usize, usize, usize)> = run
+        .iter()
+        .map(|&c| {
+            let n = c as usize - 0xAC00;
+            (n / 588, n % 588 / 28, n % 28)
+        })
+        .collect();
+    let mut out = String::new();
+    for (i, &(initial, medial, last)) in parts.iter().enumerate() {
+        // A final consonant before a vowel-initial syllable moves onto it.
+        let carried = i > 0 && initial == 11 && !LINKED[parts[i - 1].2].is_empty();
+        if !carried {
+            // "r" after an "l" final is pronounced (and written) "l".
+            let after_l = i > 0 && FINALS[parts[i - 1].2] == "l" && initial == 5;
+            out.push_str(if after_l { "l" } else { INITIALS[initial] });
+        }
+        out.push_str(MEDIALS[medial]);
+        let next_takes_it = parts.get(i + 1).is_some_and(|next| next.0 == 11) && !LINKED[last].is_empty();
+        out.push_str(if next_takes_it { LINKED[last] } else { FINALS[last] });
+    }
+    out
+}
+
+/// Hepburn reading of one hiragana (katakana is folded onto hiragana first).
+fn kana_base(c: char) -> Option<&'static str> {
+    Some(match c {
+        'あ' => "a", 'い' => "i", 'う' => "u", 'え' => "e", 'お' => "o",
+        'か' => "ka", 'き' => "ki", 'く' => "ku", 'け' => "ke", 'こ' => "ko",
+        'が' => "ga", 'ぎ' => "gi", 'ぐ' => "gu", 'げ' => "ge", 'ご' => "go",
+        'さ' => "sa", 'し' => "shi", 'す' => "su", 'せ' => "se", 'そ' => "so",
+        'ざ' => "za", 'じ' => "ji", 'ず' => "zu", 'ぜ' => "ze", 'ぞ' => "zo",
+        'た' => "ta", 'ち' => "chi", 'つ' => "tsu", 'て' => "te", 'と' => "to",
+        'だ' => "da", 'ぢ' => "ji", 'づ' => "zu", 'で' => "de", 'ど' => "do",
+        'な' => "na", 'に' => "ni", 'ぬ' => "nu", 'ね' => "ne", 'の' => "no",
+        'は' => "ha", 'ひ' => "hi", 'ふ' => "fu", 'へ' => "he", 'ほ' => "ho",
+        'ば' => "ba", 'び' => "bi", 'ぶ' => "bu", 'べ' => "be", 'ぼ' => "bo",
+        'ぱ' => "pa", 'ぴ' => "pi", 'ぷ' => "pu", 'ぺ' => "pe", 'ぽ' => "po",
+        'ま' => "ma", 'み' => "mi", 'む' => "mu", 'め' => "me", 'も' => "mo",
+        'や' => "ya", 'ゆ' => "yu", 'よ' => "yo",
+        'ら' => "ra", 'り' => "ri", 'る' => "ru", 'れ' => "re", 'ろ' => "ro",
+        'わ' => "wa", 'ゐ' => "i", 'ゑ' => "e", 'を' => "o", 'ん' => "n", 'ゔ' => "vu",
+        'ぁ' => "a", 'ぃ' => "i", 'ぅ' => "u", 'ぇ' => "e", 'ぉ' => "o",
+        'ゃ' => "ya", 'ゅ' => "yu", 'ょ' => "yo", 'ゎ' => "wa",
+        _ => return None,
+    })
+}
+
+/// One run of kana.
+fn kana(run: &[char]) -> String {
+    // Katakana sits exactly 0x60 above hiragana.
+    let fold = |c: char| match c {
+        '\u{30A1}'..='\u{30F6}' => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+        other => other,
+    };
+    let run: Vec<char> = run.iter().map(|&c| fold(c)).collect();
+    let mut out = String::new();
+    let mut double_next = false;
+    let mut i = 0;
+    while i < run.len() {
+        let c = run[i];
+        if c == 'っ' {
+            double_next = true;
+            i += 1;
+            continue;
+        }
+        if c == 'ー' {
+            // A long-vowel mark repeats the previous vowel.
+            if let Some(vowel) = out.chars().last().filter(|v| "aiueo".contains(*v)) {
+                out.push(vowel);
+            }
+            i += 1;
+            continue;
+        }
+        let Some(base) = kana_base(c) else {
+            out.push(c);
+            i += 1;
+            continue;
+        };
+        // A small ya/yu/yo (or vowel) after an i-row or other kana makes one syllable.
+        let small = run.get(i + 1).copied();
+        let mut syllable = match (base, small) {
+            (b, Some(y @ ('ゃ' | 'ゅ' | 'ょ'))) if b.ends_with('i') && b.len() > 1 => {
+                let vowel = &kana_base(y).unwrap_or("ya")[1..];
+                i += 1;
+                match b {
+                    "shi" | "chi" | "ji" => format!("{}{vowel}", &b[..b.len() - 1]),
+                    _ => format!("{}y{vowel}", &b[..b.len() - 1]),
+                }
+            }
+            (b, Some(v @ ('ぁ' | 'ぃ' | 'ぇ' | 'ぉ'))) if b.len() > 1 && (b.ends_with('u') || b.ends_with('e')) => {
+                // Loanword sounds such as ファ (fa), ティ (ti), ウェ (we).
+                i += 1;
+                let stem = match b {
+                    "fu" => "f",
+                    "te" => "t",
+                    "de" => "d",
+                    "vu" => "v",
+                    other => &other[..other.len() - 1],
+                };
+                format!("{stem}{}", kana_base(v).unwrap_or("a"))
+            }
+            (b, _) => b.to_string(),
+        };
+        if std::mem::take(&mut double_next) {
+            // A small tsu doubles the next consonant ("tch" before "ch").
+            let first = if syllable.starts_with("ch") { 't' } else { syllable.chars().next().unwrap_or('t') };
+            syllable.insert(0, first);
+        }
+        // "n" before a vowel or "y" needs an apostrophe to stay distinct.
+        if out.ends_with('n') && syllable.starts_with(['a', 'i', 'u', 'e', 'o', 'y']) && i > 0 && run[i - 1] == 'ん' {
+            out.push('\'');
+        }
+        out.push_str(&syllable);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_latin_alone() {
+        assert_eq!(romanize("Hello, world", false), None);
+        assert_eq!(romanize("", false), None);
+    }
+
+    #[test]
+    fn korean() {
+        assert_eq!(romanize("안녕하세요", false).as_deref(), Some("annyeonghaseyo"));
+        assert_eq!(romanize("음악", false).as_deref(), Some("eumak"));
+        assert_eq!(romanize("먹어", false).as_deref(), Some("meogeo"));
+        assert_eq!(romanize("사랑해 love", false).as_deref(), Some("saranghae love"));
+        assert_eq!(romanize("별이 빛나는 밤", false).as_deref(), Some("byeori bitnaneun bam"));
+    }
+
+    #[test]
+    fn chinese() {
+        assert_eq!(romanize("你好", false).as_deref(), Some("nǐ hǎo"));
+        assert_eq!(romanize("月亮，代表我的心", false).as_deref(), Some("yuè liàng，dài biǎo wǒ de xīn"));
+    }
+
+    #[test]
+    fn kana_runs() {
+        let read = |text: &str| kana(&text.chars().collect::<Vec<_>>());
+        assert_eq!(read("ありがとう"), "arigatou");
+        assert_eq!(read("コーヒー"), "koohii");
+        assert_eq!(read("ファンタジー"), "fantajii");
+        assert_eq!(read("まっちゃ"), "matcha");
+        assert_eq!(read("しんや"), "shin'ya");
+        assert_eq!(read("がっこう"), "gakkou");
+    }
+
+    #[test]
+    fn japanese_with_kanji() {
+        assert_eq!(romanize("君の名は", true).as_deref(), Some("kimi no na wa"));
+        assert_eq!(romanize("東京へ行った", true).as_deref(), Some("toukyou e itta"));
+        assert_eq!(romanize("私は音楽が好きです", true).as_deref(), Some("watashi wa ongaku ga suki desu"));
+        assert_eq!(romanize("ありがとう、world", true).as_deref(), Some("arigatou、world"));
+    }
+
+    #[test]
+    fn detects_japanese() {
+        assert!(looks_japanese(["君の名は"]));
+        assert!(!looks_japanese(["你好", "hello"]));
+    }
+}

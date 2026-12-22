@@ -1,0 +1,330 @@
+//! The merged library: tracks from every source, plus the albums and artists
+//! derived from them.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Where a track's audio comes from.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Locator {
+    /// A file on this machine.
+    File(PathBuf),
+    /// A song id on the Subsonic server of the track's source.
+    Subsonic(String),
+    /// An item id on the Jellyfin server of the track's source.
+    Jellyfin(String),
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Track {
+    /// Id of the source (see `config::SourceConfig`) this track came from.
+    pub source_id: String,
+    pub locator: Locator,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Album artist; falls back to `artist` when the tags have none.
+    pub album_artist: String,
+    pub disc: u32,
+    pub number: u32,
+    pub secs: u32,
+    /// Seconds since the Unix epoch when the track was added, 0 if unknown.
+    pub added: i64,
+    /// Where this track's cover is (or will be) cached. The file may not exist.
+    pub cover: Option<PathBuf>,
+    /// Server-side cover id to download into `cover`, for remote sources.
+    pub cover_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Album {
+    pub title: String,
+    pub artist: String,
+    /// The cover on disk, once one of `cover_candidates` exists.
+    pub cover: Option<PathBuf>,
+    /// Where its tracks say the cover is (or will be) cached.
+    pub cover_candidates: Vec<PathBuf>,
+    /// Newest `added` among its tracks.
+    pub added: i64,
+    /// Indices into `Library::tracks`, in disc/track order.
+    pub tracks: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Artist {
+    pub name: String,
+    /// Indices into `Library::albums`.
+    pub albums: Vec<usize>,
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub tracks: Vec<Track>,
+    pub albums: Vec<Album>,
+    pub artists: Vec<Artist>,
+    /// For each track, the index of its album.
+    pub album_of: Vec<usize>,
+    /// Track indices, newest first.
+    pub recent_tracks: Vec<usize>,
+    /// Album indices, newest first.
+    pub recent_albums: Vec<usize>,
+}
+
+impl Library {
+    /// Build the library from every source's tracks.
+    pub fn build(mut tracks: Vec<Track>) -> Self {
+        let key = |s: &str| s.to_lowercase();
+        tracks.sort_by(|a, b| {
+            (key(&a.album_artist), key(&a.album), a.disc, a.number, key(&a.title)).cmp(&(
+                key(&b.album_artist),
+                key(&b.album),
+                b.disc,
+                b.number,
+                key(&b.title),
+            ))
+        });
+
+        let mut albums: Vec<Album> = Vec::new();
+        let mut album_index: HashMap<(String, String), usize> = HashMap::new();
+        let mut album_of = Vec::with_capacity(tracks.len());
+        for (i, t) in tracks.iter().enumerate() {
+            let k = (key(&t.album_artist), key(&t.album));
+            let ai = *album_index.entry(k).or_insert_with(|| {
+                albums.push(Album {
+                    title: t.album.clone(),
+                    artist: t.album_artist.clone(),
+                    cover: None,
+                    cover_candidates: Vec::new(),
+                    added: 0,
+                    tracks: Vec::new(),
+                });
+                albums.len() - 1
+            });
+            album_of.push(ai);
+            let album = &mut albums[ai];
+            album.tracks.push(i);
+            album.added = album.added.max(t.added);
+            if let Some(path) = &t.cover {
+                if !album.cover_candidates.contains(path) {
+                    album.cover_candidates.push(path.clone());
+                }
+            }
+        }
+
+        let mut artists: Vec<Artist> = Vec::new();
+        let mut artist_index: HashMap<String, usize> = HashMap::new();
+        for (ai, album) in albums.iter().enumerate() {
+            let idx = *artist_index.entry(key(&album.artist)).or_insert_with(|| {
+                artists.push(Artist { name: album.artist.clone(), albums: Vec::new() });
+                artists.len() - 1
+            });
+            artists[idx].albums.push(ai);
+        }
+
+        let mut recent_tracks: Vec<usize> = (0..tracks.len()).collect();
+        recent_tracks.sort_by_key(|&i| std::cmp::Reverse(tracks[i].added));
+        let mut recent_albums: Vec<usize> = (0..albums.len()).collect();
+        recent_albums.sort_by_key(|&i| std::cmp::Reverse(albums[i].added));
+
+        // Each album can also get a cover fetched online; it is tried last.
+        for album in &mut albums {
+            if let Ok(path) = crate::sources::online_cover_path(&album.artist, &album.title) {
+                album.cover_candidates.push(path);
+            }
+        }
+        let mut library = Self { tracks, albums, artists, album_of, recent_tracks, recent_albums };
+        library.refresh_covers();
+        library
+    }
+
+    /// Pick up covers that have appeared on disk since the last look. Only
+    /// albums still without a cover are checked. Returns true if any changed.
+    pub fn refresh_covers(&mut self) -> bool {
+        let mut changed = false;
+        for album in self.albums.iter_mut().filter(|a| a.cover.is_none()) {
+            album.cover = album.cover_candidates.iter().find(|p| p.exists()).cloned();
+            changed |= album.cover.is_some();
+        }
+        changed
+    }
+
+    /// Cover for a track: its album's cover, when one is on disk.
+    pub fn cover_of(&self, track: usize) -> Option<&PathBuf> {
+        self.albums[self.album_of[track]].cover.as_ref()
+    }
+
+    /// Track indices whose title, artist or album contains `query` (case-insensitive).
+    pub fn search(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        (0..self.tracks.len())
+            .filter(|&i| {
+                let t = &self.tracks[i];
+                t.title.to_lowercase().contains(&q)
+                    || t.artist.to_lowercase().contains(&q)
+                    || t.album.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+}
+
+/// One line of lyrics; `at` is its start in seconds when the lyrics are timed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LyricLine {
+    pub at: Option<f32>,
+    pub text: String,
+}
+
+/// Parse lyrics text: LRC (`[mm:ss.xx]line`, possibly several stamps per line)
+/// or plain text. LRC metadata tags like `[ar:...]` are dropped.
+pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let mut rest = raw.trim();
+        let mut stamps = Vec::new();
+        let mut metadata = false;
+        while let Some(end) = rest.strip_prefix('[').and_then(|r| r.find(']')) {
+            let tag = &rest[1..=end];
+            match parse_stamp(tag) {
+                Some(at) => stamps.push(at),
+                None if tag.contains(':') && stamps.is_empty() => metadata = true,
+                None => break,
+            }
+            rest = rest[end + 2..].trim_start();
+        }
+        if metadata && stamps.is_empty() {
+            continue;
+        }
+        let text = rest.trim().to_string();
+        if stamps.is_empty() {
+            lines.push(LyricLine { at: None, text });
+        } else {
+            lines.extend(stamps.into_iter().map(|at| LyricLine { at: Some(at), text: text.clone() }));
+        }
+    }
+    if lines.iter().any(|l| l.at.is_some()) {
+        lines.retain(|l| l.at.is_some());
+        lines.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    // Trim blank lines at both ends.
+    while lines.last().is_some_and(|l| l.text.is_empty()) {
+        lines.pop();
+    }
+    let first = lines.iter().position(|l| !l.text.is_empty()).unwrap_or(lines.len());
+    lines.drain(..first);
+    lines
+}
+
+/// `mm:ss`, `mm:ss.xx` or `hh:mm:ss.xx` to seconds.
+fn parse_stamp(tag: &str) -> Option<f32> {
+    let mut total = 0.;
+    let parts: Vec<&str> = tag.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    for part in parts {
+        let value: f32 = part.trim().parse().ok()?;
+        if value < 0. {
+            return None;
+        }
+        total = total * 60. + value;
+    }
+    Some(total)
+}
+
+/// Index of the line being sung at `position` seconds, for timed lyrics.
+pub fn current_lyric(lines: &[LyricLine], position: f32) -> Option<usize> {
+    lines.iter().rposition(|l| l.at.is_some_and(|at| at <= position))
+}
+
+pub fn format_time(secs: u32) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+/// A stable hue (0.0..1.0) for placeholder art, derived from a name.
+pub fn hue_of(name: &str) -> f32 {
+    let mut h: u32 = 2166136261;
+    for b in name.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    (h % 360) as f32 / 360.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(artist: &str, album: &str, n: u32, title: &str, added: i64) -> Track {
+        Track {
+            source_id: "s".into(),
+            locator: Locator::Subsonic(title.into()),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            album_artist: artist.into(),
+            disc: 1,
+            number: n,
+            secs: 60,
+            added,
+            cover: None,
+            cover_id: None,
+        }
+    }
+
+    #[test]
+    fn groups_albums_and_artists_in_order() {
+        let lib = Library::build(vec![
+            track("B", "Two", 2, "b2", 5),
+            track("A", "One", 1, "a1", 1),
+            track("B", "Two", 1, "b1", 9),
+            track("b", "Three", 1, "c1", 3),
+        ]);
+        assert_eq!(lib.albums.len(), 3);
+        assert_eq!(lib.artists.len(), 2, "artist names group case-insensitively");
+        let two = lib.albums.iter().find(|a| a.title == "Two").unwrap();
+        let titles: Vec<_> = two.tracks.iter().map(|&i| lib.tracks[i].title.as_str()).collect();
+        assert_eq!(titles, ["b1", "b2"]);
+        assert_eq!(two.added, 9);
+        assert_eq!(lib.tracks[lib.recent_tracks[0]].title, "b1");
+        assert_eq!(lib.albums[lib.recent_albums[0]].title, "Two");
+    }
+
+    #[test]
+    fn search_matches_any_field_case_insensitively() {
+        let lib = Library::build(vec![track("Mira", "Tide", 1, "Harbour", 0), track("Oak", "North", 1, "Pine", 0)]);
+        assert_eq!(lib.search("  ").len(), 0);
+        assert_eq!(lib.search("harb").len(), 1);
+        assert_eq!(lib.search("OAK").len(), 1);
+        assert_eq!(lib.search("north").len(), 1);
+        assert_eq!(lib.search("zzz").len(), 0);
+    }
+
+    #[test]
+    fn parses_timed_and_plain_lyrics() {
+        let timed = parse_lyrics("[ar:Someone]\n[00:12.50]Second\n[00:01.00][01:05]First\n\n");
+        let got: Vec<_> = timed.iter().map(|l| (l.at, l.text.as_str())).collect();
+        assert_eq!(got, [(Some(1.0), "First"), (Some(12.5), "Second"), (Some(65.0), "First")]);
+        assert_eq!(current_lyric(&timed, 0.5), None);
+        assert_eq!(current_lyric(&timed, 12.5), Some(1));
+        assert_eq!(current_lyric(&timed, 999.), Some(2));
+
+        let plain = parse_lyrics("\nLine one\n\n[Chorus]\nLine two\n");
+        let got: Vec<_> = plain.iter().map(|l| (l.at, l.text.as_str())).collect();
+        assert_eq!(got, [(None, "Line one"), (None, ""), (None, "[Chorus]"), (None, "Line two")]);
+        assert_eq!(current_lyric(&plain, 10.), None);
+        assert!(parse_lyrics("").is_empty());
+    }
+
+    #[test]
+    fn formats_time() {
+        assert_eq!(format_time(0), "0:00");
+        assert_eq!(format_time(214), "3:34");
+        assert_eq!(format_time(3723), "1:02:03");
+    }
+}

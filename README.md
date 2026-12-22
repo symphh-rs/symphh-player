@@ -1,0 +1,74 @@
+# symphh
+
+A Material-style desktop music player that plays from several sources at once:
+folders on your computer, Navidrome and other Subsonic servers, and Jellyfin.
+Written in Rust with [GPUI](https://github.com/zed-industries/gpui) and
+[GPUI Kit](https://github.com/longbridge/gpui-kit).
+
+![symphh's now-playing page](docs/screenshot.png)
+
+This is early software. It is developed and tested on Linux; macOS and Windows
+builds are untested.
+
+## What it does
+
+- **One library from many sources.** Albums, artists and search span every
+  source you add. Covers are cached locally.
+- **Playback** with a queue, shuffle, repeat, seeking and volume. The queue and
+  your place in it come back after a restart.
+- **Now-playing page** with the queue, lyrics, or the player alone.
+- **Lyrics** from files beside local tracks (`.lrc`, `.txt`), embedded tags,
+  or your server. Timed lyrics follow the song, and clicking a line seeks to it.
+  Chinese, Japanese and Korean lines can show a Latin-script reading.
+- **Visualiser** in seven styles, fullscreen.
+- **Colour** taken from the playing album's cover, or from a palette, with
+  light, dark and true-black themes.
+- **Desktop integration** on Linux through MPRIS: media keys, shell widgets
+  and `playerctl`.
+- **Keyboard shortcuts** for everything common. Press Ctrl+/ in the app to
+  list them.
+
+## Build and run
+
+You need a recent stable Rust toolchain. On Linux you also need the usual
+development packages for Wayland or X11, Vulkan, fontconfig, ALSA and D-Bus.
+
+```bash
+cargo run --release
+```
+
+The first build takes a while and downloads a Japanese dictionary (IPADIC)
+that is compiled into the app for lyric readings.
+
+## Adding music
+
+Open **Sources** and choose **Add folder** or **Add server**.
+
+- Your password is used once to sign in and is never saved. Only a sign-in
+  token is kept, in the system keychain, or in a file only you can read if no
+  keychain is available.
+- Remote tracks are downloaded in full before they play.
+
+## Things that go online
+
+Besides your own servers, symphh contacts two outside services, and only when
+**Settings → Library → Fetch missing lyrics and covers** is on (the default):
+
+- [lrclib.net](https://lrclib.net) for lyrics, sending a track's title,
+  artist, album and length.
+- [MusicBrainz](https://musicbrainz.org) and the
+  [Cover Art Archive](https://coverartarchive.org) for album covers, sending
+  an album's artist and title.
+
+## Where things are kept
+
+On Linux, settings, sources and the saved queue are in `~/.config/symphh`,
+and cached covers are in `~/.cache/symphh`.
+
+## Licence
+
+symphh is licensed under the GNU General Public License, version 3. See
+[LICENSE](LICENSE).
+
+The bundled Rubik and Gabarito fonts are licensed under the SIL Open Font
+License; their licence texts are in [assets/fonts](assets/fonts).
