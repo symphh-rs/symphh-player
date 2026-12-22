@@ -22,7 +22,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::config::{self, Collections, Levelling, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::config::{self, Collections, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
 use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric, format_time, hue_of, parse_lyrics};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
@@ -417,6 +417,8 @@ pub struct Shell {
     cover_epoch: u64,
     /// Volume to return to when unmuting.
     muted: Option<f32>,
+    /// Where the shown lyrics came from, and whether the other place may have some too.
+    lyric_origin: Option<(sources::LyricsOrigin, bool)>,
     /// Which of the player page's volume and speed pills the pointer is over.
     open_pill: Option<&'static str>,
     /// Clock for the seek bar's wave animation.
@@ -625,6 +627,7 @@ impl Shell {
             mode_epoch: 0,
             cover_epoch: 0,
             muted: None,
+            lyric_origin: None,
             open_pill: None,
             started_at: std::time::Instant::now(),
             page_seek_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -862,6 +865,26 @@ impl Shell {
         if let Err(err) = config::save_collections(&self.collections) {
             self.notice = Some(format!("Could not save your playlists: {err:#}"));
         }
+    }
+
+    /// Which lyrics the user picked for a track; `Auto` when they never did.
+    fn lyrics_choice(&self, key: &TrackKey) -> LyricsChoice {
+        self.collections.lyrics.iter().find(|pick| &pick.track == key).map(|pick| pick.choice).unwrap_or_default()
+    }
+
+    /// Remember which lyrics to use for the playing track, and show them.
+    fn choose_lyrics(&mut self, choice: LyricsChoice, cx: &mut Context<Self>) {
+        let Some(key) = self.current().map(Track::key) else { return };
+        self.collections.lyrics.retain(|pick| pick.track != key);
+        self.collections.lyrics.push(config::LyricsPick { track: key, choice });
+        self.save_collections();
+        // A translation belongs to the lyrics it was made from.
+        self.lyric_translations.clear();
+        self.translation = TranslationState::None;
+        self.show_translation = false;
+        self.lyric_line = None;
+        self.load_lyrics(cx);
+        cx.notify();
     }
 
     fn is_liked(&self, key: &TrackKey) -> bool {
@@ -1123,10 +1146,13 @@ impl Shell {
         };
         self.lyrics = Lyrics::Loading;
         let (generation, online) = (self.generation, self.settings.auto_fetch);
+        let choice = self.lyrics_choice(&track.key());
         // Lines and their readings are worked out off the UI thread: the first
         // Japanese line loads a dictionary.
         let task = cx.background_executor().spawn(async move {
-            let lines = sources::lyrics(&source, &track, online)?.map(|t| parse_lyrics(&t)).unwrap_or_default();
+            let found = sources::lyrics(&source, &track, online, choice)?;
+            let origin = found.as_ref().map(|found| (found.origin, found.other));
+            let lines = found.map(|found| parse_lyrics(&found.text)).unwrap_or_default();
             let japanese = crate::romanize::looks_japanese(lines.iter().map(|l| l.text.as_str()));
             let readings: Vec<Option<String>> =
                 lines.iter().map(|l| crate::romanize::romanize(&l.text, japanese)).collect();
@@ -1136,7 +1162,7 @@ impl Shell {
                 .collect();
             let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
             let language = sources::translate::source_language(&texts, japanese);
-            anyhow::Ok((lines, readings, ruby, language))
+            anyhow::Ok((lines, readings, ruby, language, origin))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1145,10 +1171,11 @@ impl Shell {
                 if this.generation != generation {
                     return;
                 }
-                let (lines, readings, ruby, language) = result.unwrap_or_else(|err| {
+                let (lines, readings, ruby, language, origin) = result.unwrap_or_else(|err| {
                     log::warn!("lyrics: {err:#}");
-                    (Vec::new(), Vec::new(), Vec::new(), None)
+                    (Vec::new(), Vec::new(), Vec::new(), None, None)
                 });
+                this.lyric_origin = origin;
                 this.lyric_readings = readings;
                 this.lyric_ruby = ruby;
                 this.lyric_language = language;
@@ -3225,8 +3252,21 @@ impl Shell {
                                     "Partly translated: today's free translation allowance ran out"
                                 }
                                 (TranslationState::Failed, _) => "No English found, and translation is unavailable",
-                                (TranslationState::None, true) => "Timed to the music",
-                                (TranslationState::None, false) => "Not timed",
+                                (TranslationState::None, timed) => {
+                                    use sources::LyricsOrigin::Online;
+                                    let wanted_online = self.current().map(|t| self.lyrics_choice(&t.key()))
+                                        == Some(LyricsChoice::Online);
+                                    match (timed, self.lyric_origin.map(|(origin, _)| origin)) {
+                                        (true, Some(Online)) => "Timed · from LRCLIB",
+                                        (false, Some(Online)) => "Not timed · from LRCLIB",
+                                        (true, _) if wanted_online => "Timed · from your library, none found online",
+                                        (false, _) if wanted_online => {
+                                            "Not timed · from your library, none found online"
+                                        }
+                                        (true, _) => "Timed · from your library",
+                                        (false, _) => "Not timed · from your library",
+                                    }
+                                }
                             },
                             div()
                                 .relative()
@@ -3318,7 +3358,27 @@ impl Shell {
                         )
                         .into_any_element()
                 });
-                Some(panel_frame("Lyrics", detail.to_string(), translate, p).child(body))
+                // Swap between the track's own lyrics and the online ones; the
+                // choice is remembered for this track.
+                let swap = match (&self.lyrics, self.lyric_origin) {
+                    (Lyrics::Ready(_), Some((sources::LyricsOrigin::Provided, _))) => {
+                        Some(("Use online lyrics", LyricsChoice::Online))
+                    }
+                    (Lyrics::Ready(_), Some((sources::LyricsOrigin::Online, true))) => {
+                        Some(("Use library lyrics", LyricsChoice::Provided))
+                    }
+                    _ => None,
+                }
+                .map(|(label, choice)| {
+                    Button::new("swap-lyrics")
+                        .ghost()
+                        .rounded(ButtonRounded::Size(px(20.)))
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_lyrics(choice, cx)))
+                });
+                let actions = (swap.is_some() || translate.is_some())
+                    .then(|| h_flex().flex_none().gap_2().children(swap).children(translate).into_any_element());
+                Some(panel_frame("Lyrics", detail.to_string(), actions, p).child(body))
             }
         };
 

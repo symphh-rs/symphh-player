@@ -301,6 +301,27 @@ pub struct Collections {
     /// Newest like last.
     pub liked: Vec<crate::library::TrackKey>,
     pub playlists: Vec<Playlist>,
+    /// Tracks whose lyrics the user chose a source for.
+    pub lyrics: Vec<LyricsPick>,
+}
+
+/// Which lyrics to show for a track that may have them in two places.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsChoice {
+    /// The track's own, unless only the online ones are timed.
+    #[default]
+    Auto,
+    /// The ones in the file or on its server.
+    Provided,
+    /// The ones found online.
+    Online,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LyricsPick {
+    pub track: crate::library::TrackKey,
+    pub choice: LyricsChoice,
 }
 
 pub fn load_collections() -> Result<Collections> {
@@ -382,6 +403,7 @@ mod tests {
         let collections = Collections {
             liked: vec![key("a")],
             playlists: vec![Playlist { id: "p1".into(), name: "Road trip".into(), tracks: vec![key("a"), key("b")] }],
+            lyrics: vec![LyricsPick { track: key("b"), choice: LyricsChoice::Online }],
         };
         let json = serde_json::to_string(&collections).unwrap();
         assert_eq!(serde_json::from_str::<Collections>(&json).unwrap(), collections);

@@ -73,73 +73,127 @@ pub fn download(source: &SourceConfig, locator: &Locator) -> Result<Vec<u8>> {
     }
 }
 
-/// Where a track's fetched lyrics are kept on disk.
-fn lyrics_cache(track: &Track) -> Result<PathBuf> {
+/// Where a track's fetched lyrics are kept on disk: `own` for what its
+/// server gave, `online` for what LRCLIB gave.
+fn lyrics_cache(track: &Track, kind: &str) -> Result<PathBuf> {
     let dir = crate::config::cache_dir()?.join("lyrics");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let key = format!("{}\n{:?}", track.source_id, track.locator);
-    Ok(dir.join(format!("{:x}.lrc", md5::compute(key))))
+    Ok(dir.join(format!("{:x}.{kind}.lrc", md5::compute(key))))
 }
 
 /// How long a "this track has no lyrics" answer is trusted before asking again.
 const NO_LYRICS_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
-/// Lyrics for a track as text (LRC when timed), or `None` if there are none.
-/// The track's own source is asked first; with `online`, LRCLIB is the fallback.
-///
-/// Lyrics fetched from a server or online are saved on this computer and
-/// read from there afterwards. Local files are read directly each time, so
-/// edits to a `.lrc` file show up at once.
-pub fn lyrics(source: &SourceConfig, track: &Track, online: bool) -> Result<Option<String>> {
-    if let (SourceKind::Local { .. }, Locator::File(path)) = (&source.kind, &track.locator) {
-        if let Some(text) = local::lyrics(path) {
-            return Ok(Some(text));
-        }
-    }
-    let cache = lyrics_cache(track).ok();
+/// Where the lyrics being shown came from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LyricsOrigin {
+    /// The file itself, or the server it lives on.
+    Provided,
+    /// LRCLIB.
+    Online,
+}
+
+pub struct FoundLyrics {
+    /// LRC when timed, plain text otherwise.
+    pub text: String,
+    pub origin: LyricsOrigin,
+    /// Whether switching to the other origin could show something else:
+    /// always possible from provided lyrics, since online may not have been asked.
+    pub other: bool,
+}
+
+/// Read a cached answer, or work it out with `fetch` and remember it. A
+/// "nothing there" answer is remembered for a week too.
+fn remembered(track: &Track, kind: &str, fetch: impl FnOnce() -> Result<Option<String>>) -> Result<Option<String>> {
+    let cache = lyrics_cache(track, kind).ok();
     if let Some(text) = cache.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
         if !text.trim().is_empty() {
             return Ok(Some(text));
         }
     }
-    // A recent "nothing found" is not asked again for a while.
-    let none_marker = cache.as_ref().map(|path| path.with_extension("none"));
-    let recently_none = none_marker
+    let marker = cache.as_ref().map(|path| path.with_extension("none"));
+    let recently_none = marker
         .as_ref()
         .and_then(|path| std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok())
         .is_some_and(|age| age < NO_LYRICS_FOR);
     if recently_none {
         return Ok(None);
     }
-
-    let mut found = match (&source.kind, &track.locator) {
-        (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
-            subsonic::Client::for_source(&source.id, url, username)?.lyrics(id)?
-        }
-        (SourceKind::Jellyfin { url, user_id, .. }, Locator::Jellyfin(id)) => {
-            jellyfin::Client::for_source(&source.id, url, user_id)?.lyrics(id)?
-        }
-        _ => None,
-    };
-    if found.is_none() && online {
-        // Multi-artist tags ("A; B, C") rarely match; LRCLIB knows the first artist.
-        let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
-        found = lrclib::lyrics(&track.title, artist, &track.album, track.secs);
-    }
-    match (&found, cache, none_marker) {
+    let found = fetch()?;
+    match (&found, cache, marker) {
         (Some(text), Some(path), marker) => {
             let _ = write_atomically(&path, text.as_bytes());
             if let Some(marker) = marker {
                 let _ = std::fs::remove_file(marker);
             }
         }
-        // Only remember "none" when online lookup was allowed to try too.
-        (None, _, Some(marker)) if online => {
+        (None, _, Some(marker)) => {
             let _ = std::fs::write(marker, b"");
         }
         _ => {}
     }
     Ok(found)
+}
+
+/// Lyrics for a track, or `None` if there are none.
+///
+/// A track can have lyrics in two places: its own (in the file, or from its
+/// server) and online (LRCLIB, asked only with `online`, or when the user
+/// chose the online ones for this track). Left on `Auto`, the track's own win
+/// unless they are untimed and the online ones are timed: files often carry
+/// plain text while a timed version exists online.
+///
+/// Lyrics fetched from a server or online are saved on this computer and
+/// read from there afterwards. Local files are read directly each time, so
+/// edits to a `.lrc` file show up at once.
+pub fn lyrics(
+    source: &SourceConfig,
+    track: &Track,
+    online: bool,
+    choice: crate::config::LyricsChoice,
+) -> Result<Option<FoundLyrics>> {
+    use crate::config::LyricsChoice;
+    let provided = match (&source.kind, &track.locator) {
+        (SourceKind::Local { .. }, Locator::File(path)) => local::lyrics(path),
+        (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
+            remembered(track, "own", || subsonic::Client::for_source(&source.id, url, username)?.lyrics(id))?
+        }
+        (SourceKind::Jellyfin { url, user_id, .. }, Locator::Jellyfin(id)) => {
+            remembered(track, "own", || jellyfin::Client::for_source(&source.id, url, user_id)?.lyrics(id))?
+        }
+        _ => None,
+    };
+    let from_online = || {
+        remembered(track, "online", || {
+            // Multi-artist tags ("A; B, C") rarely match; LRCLIB knows the first artist.
+            let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
+            Ok(lrclib::lyrics(&track.title, artist, &track.album, track.secs))
+        })
+    };
+    let own = |text: String| FoundLyrics { text, origin: LyricsOrigin::Provided, other: true };
+    let fetched = |text: String, other: bool| FoundLyrics { text, origin: LyricsOrigin::Online, other };
+    let has_own = provided.is_some();
+    Ok(match choice {
+        LyricsChoice::Provided if has_own => provided.map(own),
+        // Asking for the online ones by hand works even with automatic lookups off.
+        LyricsChoice::Online => match from_online()? {
+            Some(text) => Some(fetched(text, has_own)),
+            None => provided.map(own),
+        },
+        _ if provided.as_deref().is_some_and(is_timed) || !online => provided.map(own),
+        _ => match (provided, from_online()?) {
+            // Untimed either way: the track's own are the ones to trust.
+            (Some(mine), Some(theirs)) if !is_timed(&theirs) => Some(own(mine)),
+            (_, Some(theirs)) => Some(fetched(theirs, has_own)),
+            (mine, None) => mine.map(own),
+        },
+    })
+}
+
+/// Whether lyrics text carries a time for its lines.
+fn is_timed(text: &str) -> bool {
+    crate::library::parse_lyrics(text).iter().any(|line| line.at.is_some())
 }
 
 /// English for a track's lyrics, asked for by the user. First an English
