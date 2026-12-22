@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -356,11 +357,6 @@ impl Audio {
             rodio::Decoder::try_from(file).map_err(|e| anyhow!("Can't play {}: {e}", path.display()))?;
         Ok(Self(Box::new(decoder)))
     }
-
-    /// Audio held in memory (a downloaded track), with seeking enabled.
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        Ok(Self(Box::new(decode(bytes)?)))
-    }
 }
 
 struct Deck {
@@ -561,6 +557,7 @@ impl Player {
 }
 
 /// Decode audio held in memory (a downloaded track), with seeking enabled.
+#[cfg(test)]
 fn decode(bytes: Vec<u8>) -> Result<rodio::Decoder<Cursor<Vec<u8>>>> {
     let len = bytes.len() as u64;
     rodio::Decoder::builder()

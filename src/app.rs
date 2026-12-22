@@ -521,7 +521,11 @@ pub struct Shell {
     /// Chosen when a track starts, so preloading and shuffle agree.
     next_up: Option<usize>,
     /// The next track's audio, downloaded ahead of time (remote tracks only).
-    preloaded: Option<(TrackKey, Vec<u8>)>,
+    /// The next track's audio, already in the song cache.
+    preloaded: Option<(TrackKey, PathBuf)>,
+    /// The song-cache file the playing track is read from, so it isn't removed.
+    playing_file: Option<PathBuf>,
+    song_cache_slider: Entity<SliderState>,
     preloading: Option<TrackKey>,
     /// The next track is already lined up in the player for a gapless join.
     gapless_queued: bool,
@@ -572,6 +576,9 @@ impl Shell {
         });
         let balance_slider =
             cx.new(|_| SliderState::new().min(-1.).max(1.).step(0.05).default_value(playback.effects.balance));
+        let song_cache_slider = cx.new(|_| {
+            SliderState::new().min(0.).max(1.).step(0.005).default_value(cache_slider_position(settings.song_cache_mb))
+        });
         let crossfade_slider = cx.new(|_| SliderState::new().min(0.).max(12.).step(0.5).default_value(playback.crossfade));
         let speed_slider = cx.new(|_| SliderState::new().min(0.5).max(2.).step(0.05).default_value(playback.speed));
         let form = ServerForm {
@@ -717,6 +724,8 @@ impl Shell {
             shuffle: false,
             next_up: None,
             preloaded: None,
+            playing_file: None,
+            song_cache_slider,
             preloading: None,
             gapless_queued: false,
             blend_next: None,
@@ -1576,6 +1585,11 @@ impl Shell {
         gain.unwrap_or(0.).clamp(-18., 12.)
     }
 
+    /// Song-cache files that must not be removed: the one playing and the one lined up.
+    fn songs_in_use(&self) -> Vec<PathBuf> {
+        self.playing_file.iter().chain(self.preloaded.iter().map(|(_, file)| file)).cloned().collect()
+    }
+
     /// Whether a queued track can start instantly: a local file, or a remote
     /// track whose audio has already been downloaded.
     fn is_ready(&self, position: usize) -> bool {
@@ -1595,11 +1609,13 @@ impl Shell {
             Locator::File(path) => Some(Audio::from_file(path)),
             _ => {
                 let key = track.key();
-                let (have, bytes) = self.preloaded.take()?;
+                let (have, file) = self.preloaded.take()?;
                 if have == key {
-                    Some(Audio::from_bytes(bytes))
+                    let audio = Audio::from_file(&file);
+                    self.playing_file = Some(file);
+                    Some(audio)
                 } else {
-                    self.preloaded = Some((have, bytes));
+                    self.preloaded = Some((have, file));
                     None
                 }
             }
@@ -1645,7 +1661,10 @@ impl Shell {
         };
         self.loading = true;
         let generation = self.generation;
-        let task = cx.background_executor().spawn(async move { sources::download(&source, &track.locator) });
+        let (limit, keep) = (self.settings.song_cache_mb, self.songs_in_use());
+        let task = cx
+            .background_executor()
+            .spawn(async move { sources::song_file(&source, &track.locator, limit, &keep) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1654,7 +1673,16 @@ impl Shell {
                     return;
                 }
                 this.loading = false;
-                this.launch(result.and_then(Audio::from_bytes), 0., cx);
+                let audio = result.and_then(|file| {
+                    let audio = Audio::from_file(&file);
+                    if audio.is_err() {
+                        // Not audio (an error page, a cut-off download): don't keep it.
+                        let _ = std::fs::remove_file(&file);
+                    }
+                    this.playing_file = Some(file);
+                    audio
+                });
+                this.launch(audio, 0., cx);
                 cx.notify();
             })
             .ok();
@@ -1729,14 +1757,17 @@ impl Shell {
         }
         let Some(source) = self.source(&track.source_id).cloned() else { return };
         self.preloading = Some(key.clone());
-        let task = cx.background_executor().spawn(async move { sources::download(&source, &track.locator) });
+        let (limit, keep) = (self.settings.song_cache_mb, self.songs_in_use());
+        let task = cx
+            .background_executor()
+            .spawn(async move { sources::song_file(&source, &track.locator, limit, &keep) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, _| {
                 if this.preloading.as_ref() == Some(&key) {
                     this.preloading = None;
                     match result {
-                        Ok(bytes) => this.preloaded = Some((key, bytes)),
+                        Ok(file) => this.preloaded = Some((key, file)),
                         Err(err) => log::warn!("preloading the next track: {err:#}"),
                     }
                 }
@@ -2000,6 +2031,17 @@ impl Shell {
             // Snap to the middle when close, so centre is easy to find.
             this.settings.playback.effects.balance = if balance.abs() < 0.04 { 0. } else { balance };
             this.playback_changed(released, cx);
+        }));
+        watching.push(cx.subscribe(&self.song_cache_slider, |this, _, event: &SliderEvent, cx| {
+            let (position, released) = value(event);
+            this.settings.song_cache_mb = cache_size_at(position);
+            if released {
+                this.save_settings();
+                // A smaller limit takes effect at once.
+                let (limit, keep) = (this.settings.song_cache_mb, this.songs_in_use());
+                cx.background_executor().spawn(async move { sources::shrink_song_cache(limit, &keep) }).detach();
+            }
+            cx.notify();
         }));
         watching.push(cx.subscribe(&self.crossfade_slider, |this, _, event: &SliderEvent, cx| {
             let (seconds, released) = value(event);
@@ -4523,6 +4565,41 @@ impl Shell {
                         p,
                     ))
                     .child(setting_row(
+                        "Song cache",
+                        "Songs from your servers are kept on this computer, so they start at once and \
+                         play again without downloading. When it is full, the ones played longest ago \
+                         are removed.",
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .w(px(120.))
+                                    .items_end()
+                                    .child(div().text_sm().child(megabytes(self.settings.song_cache_mb as u64)))
+                                    .child(div().text_xs().text_color(p.on_surface_variant).child(format!(
+                                        "{} used",
+                                        megabytes(sources::song_cache_used() / (1024 * 1024))
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .w(px(200.))
+                                    .child(Slider::new(&self.song_cache_slider).accessibility_label("Song cache size")),
+                            )
+                            .child(
+                                Button::new("clear-song-cache")
+                                    .ghost()
+                                    .rounded(ButtonRounded::Size(px(20.)))
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        sources::shrink_song_cache(0, &this.songs_in_use());
+                                        cx.notify();
+                                    })),
+                            ),
+                        p,
+                    ))
+                    .child(setting_row(
                         "Update automatically",
                         "Looks for a newer release on GitHub when sympHH starts, downloads it, and \
                          installs it the next time sympHH starts.",
@@ -6163,6 +6240,35 @@ fn paint_visualizer(
         }
         Visualizer::AsciiBars | Visualizer::AsciiWave => {}
     }
+}
+
+/// A size in megabytes as people write it: "850 MB", "1 GB", "2.5 GB".
+fn megabytes(mb: u64) -> String {
+    if mb < 1024 {
+        format!("{mb} MB")
+    } else if mb % 1024 == 0 {
+        format!("{} GB", mb / 1024)
+    } else {
+        format!("{:.1} GB", mb as f64 / 1024.)
+    }
+}
+
+/// The song cache slider runs from 100 MB to 30 GB. Its scale is stretched so
+/// the small sizes are not crammed into the first few pixels: position
+/// 0.0..=1.0 maps to a size that multiplies evenly along the way.
+fn cache_size_at(position: f32) -> u32 {
+    let (least, most) = sources::SONG_CACHE_MB;
+    let exact = least as f64 * (most as f64 / least as f64).powf(position.clamp(0., 1.) as f64);
+    // Land on round numbers: steps of 50 MB below 1 GB, half gigabytes above.
+    let step = if exact < 1024. { 50. } else { 512. };
+    ((exact / step).round() * step).clamp(least as f64, most as f64) as u32
+}
+
+/// Where the slider sits for a size; the inverse of `cache_size_at`.
+fn cache_slider_position(mb: u32) -> f32 {
+    let (least, most) = sources::SONG_CACHE_MB;
+    let mb = mb.clamp(least, most) as f64;
+    ((mb / least as f64).ln() / (most as f64 / least as f64).ln()) as f32
 }
 
 /// The symphh mark: a pair of notes joined by a wave, on a rounded tile.

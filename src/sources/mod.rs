@@ -285,6 +285,85 @@ fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The smallest and largest size the song cache can be set to, in megabytes.
+pub const SONG_CACHE_MB: (u32, u32) = (100, 30 * 1024);
+
+fn song_cache_dir() -> Result<PathBuf> {
+    let dir = crate::config::cache_dir()?.join("songs");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// A remote track's audio as a file on this computer, downloading it first
+/// if it is not in the song cache. Playing from the file keeps a whole
+/// track's audio out of memory, and a track played again needs no download.
+///
+/// The cache is kept under `limit_mb` by removing the songs played longest
+/// ago; `keep` names files that must stay (the ones playing or about to).
+pub fn song_file(
+    source: &SourceConfig,
+    locator: &Locator,
+    limit_mb: u32,
+    keep: &[PathBuf],
+) -> Result<PathBuf> {
+    let dir = song_cache_dir()?;
+    let path = dir.join(format!("{:x}.audio", md5::compute(format!("{}\n{locator:?}", source.id))));
+    if path.is_file() {
+        // Played again: it becomes the newest, so the last to be removed.
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+        return Ok(path);
+    }
+    let bytes = download(source, locator)?;
+    write_atomically(&path, &bytes)?;
+    drop(bytes);
+    let mut staying = keep.to_vec();
+    staying.push(path.clone());
+    trim_songs(&dir, limit_mb as u64 * 1024 * 1024, &staying);
+    Ok(path)
+}
+
+/// Delete the least recently played songs in `dir` until what is left fits
+/// in `limit` bytes. Files in `keep`, and any the system won't let go of
+/// (one being played, on Windows), stay. Returns the bytes still used.
+fn trim_songs(dir: &Path, limit: u64, keep: &[PathBuf]) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut songs: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            let path = entry.path();
+            // Half-written downloads are not songs yet.
+            (meta.is_file() && path.extension().is_some_and(|e| e == "audio"))
+                .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), path))
+        })
+        .collect();
+    songs.sort();
+    let mut used: u64 = songs.iter().map(|(_, size, _)| size).sum();
+    for (_, size, path) in &songs {
+        if used <= limit {
+            break;
+        }
+        if !keep.contains(path) && std::fs::remove_file(path).is_ok() {
+            used -= size;
+        }
+    }
+    used
+}
+
+/// How much the song cache holds now, in bytes.
+pub fn song_cache_used() -> u64 {
+    song_cache_dir().map(|dir| trim_songs(&dir, u64::MAX, &[])).unwrap_or(0)
+}
+
+/// Bring the song cache down to `limit_mb` (0 empties it), sparing `keep`.
+pub fn shrink_song_cache(limit_mb: u32, keep: &[PathBuf]) {
+    if let Ok(dir) = song_cache_dir() {
+        trim_songs(&dir, limit_mb as u64 * 1024 * 1024, keep);
+    }
+}
+
 /// Where the cover with this key is cached. The file may not exist yet.
 pub fn cover_path(key: &str) -> Result<PathBuf> {
     let dir = crate::config::cache_dir()?.join("covers");
@@ -349,5 +428,34 @@ mod tests {
         assert!(err("example.org", "u", "p").contains("https://"));
         assert_eq!(err("https://example.org", " ", "p"), "Enter a username");
         assert_eq!(err("https://example.org", "u", ""), "Enter a password");
+    }
+
+    #[test]
+    fn the_song_cache_drops_the_oldest_first_and_spares_what_is_kept() {
+        let dir = std::env::temp_dir().join(format!("symphh-songs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+        let song = |name: &str, age: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![0u8; 1000]).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(start + std::time::Duration::from_secs(age)).unwrap();
+            path
+        };
+        let (oldest, old, new, newest) =
+            (song("a.audio", 1), song("b.audio", 2), song("c.audio", 3), song("d.audio", 4));
+        let partial = song("e.tmp", 0);
+        // Room for two songs; the oldest is being played, so it stays and the next oldest go.
+        let used = trim_songs(&dir, 2500, &[oldest.clone()]);
+        assert_eq!(used, 2000);
+        assert!(oldest.exists() && newest.exists());
+        assert!(!old.exists() && !new.exists());
+        assert!(partial.exists(), "a download in progress is left alone");
+        // Nothing to do when it already fits.
+        assert_eq!(trim_songs(&dir, 5000, &[]), 2000);
+        // Emptying it.
+        assert_eq!(trim_songs(&dir, 0, &[]), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
