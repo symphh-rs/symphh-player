@@ -26,6 +26,11 @@ on:
 permissions:
   contents: write
 
+# Two runs for the same tag would overwrite each other's files: take turns.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   GH_TOKEN: ${{ github.token }}
@@ -140,7 +145,10 @@ jobs:
           # Not signed with a developer certificate; an ad-hoc signature lets it run.
           codesign --force --deep --sign - "$app"
           ln -s /Applications stage/Applications
-          hdiutil create -volname sympHH -srcfolder stage -ov -format UDZO "dist/symphh-$version-${{ matrix.name }}.dmg"
+          # An explicit size: left to guess, hdiutil makes the image too small
+          # and fails with "No space left on device".
+          hdiutil create -volname sympHH -srcfolder stage -ov -format UDZO -fs HFS+ -size 400m \
+            "dist/symphh-$version-${{ matrix.name }}.dmg"
 
       - name: Package for Windows
         if: runner.os == 'Windows'
