@@ -375,6 +375,9 @@ pub struct Shell {
     settings_tab: usize,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
     levels: Vec<f32>,
+    analyzer: crate::visualizer::Analyzer,
+    /// When the visualiser last advanced, to know how much time a frame covers.
+    visual_frame: std::time::Instant,
     wave: Vec<f32>,
     lyrics: Lyrics,
     /// A Latin-script reading for each lyric line that has one.
@@ -547,6 +550,8 @@ impl Shell {
             visual_controls_until: std::time::Instant::now(),
             settings_tab: 0,
             levels: vec![0.; 48],
+            analyzer: crate::visualizer::Analyzer::new(48),
+            visual_frame: std::time::Instant::now(),
             wave: vec![0.; 48],
             lyrics: Lyrics::Unloaded,
             lyric_readings: Vec::new(),
@@ -2534,6 +2539,21 @@ impl Shell {
                                         .children(rows),
                                 )
                                 .child(Scrollbar::vertical(&self.lyrics_scroll))
+                                // Lines dissolve into the background at both edges.
+                                .children(self.settings.lyrics_fade.then(|| {
+                                    div().absolute().top_0().left_0().right_4().h(px(72.)).bg(linear_gradient(
+                                        180.,
+                                        linear_color_stop(p.surface, 0.),
+                                        linear_color_stop(p.surface.opacity(0.), 1.),
+                                    ))
+                                }))
+                                .children(self.settings.lyrics_fade.then(|| {
+                                    div().absolute().bottom_0().left_0().right_4().h(px(96.)).bg(linear_gradient(
+                                        180.,
+                                        linear_color_stop(p.surface.opacity(0.), 0.),
+                                        linear_color_stop(p.surface, 1.),
+                                    ))
+                                }))
                                 .into_any_element(),
                         )
                     }
@@ -2679,6 +2699,101 @@ impl Shell {
             )
     }
 
+    /// Track details across the top of the visualiser: the title large, the
+    /// artist and album under it, then file type, bitrate and sample rate.
+    fn visual_info(&self, track: &Track, p: Palette) -> AnyElement {
+        let rate = self.player.as_ref().map(|player| player.recent().1).filter(|rate| *rate > 0);
+        let source = self.source(&track.source_id).map(|s| s.label().to_string());
+        let facts: Vec<String> = [
+            track.format.clone(),
+            track.bitrate.map(|kbps| format!("{} kbps", thousands(kbps as usize))),
+            rate.map(|hz| format!("{} kHz", (hz as f32 / 100.).round() / 10.)),
+            (track.secs > 0).then(|| format_time(track.secs)),
+            source,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        v_flex()
+            .flex_none()
+            .h(px(132.))
+            .px_12()
+            .pt_8()
+            .gap_1()
+            .child(
+                div()
+                    .font_family(DISPLAY_FONT)
+                    .text_size(px(40.))
+                    .line_height(px(46.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(track.title.clone()),
+            )
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .text_size(px(18.))
+                            .text_color(p.primary)
+                            .truncate()
+                            .child(format!("{} · {}", track.artist, track.album)),
+                    )
+                    .child(h_flex().flex_none().gap_2().children(facts.into_iter().map(|fact| {
+                        div()
+                            .h(px(26.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            .bg(p.secondary_container)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.on_secondary_container)
+                            .child(fact)
+                    }))),
+            )
+            .into_any_element()
+    }
+
+    /// The line being sung, under the visualiser. Only for timed lyrics; the
+    /// space stays reserved between lines so the drawing doesn't jump.
+    fn visual_lyric(&self, p: Palette) -> Option<AnyElement> {
+        let Lyrics::Ready(lines) = &self.lyrics else { return None };
+        if !lines.iter().any(|l| l.at.is_some()) {
+            return None;
+        }
+        let now = current_lyric(lines, self.exact_position());
+        let text = now.map(|i| lines[i].text.clone()).unwrap_or_default();
+        let reading =
+            now.and_then(|i| self.lyric_readings.get(i).cloned().flatten()).filter(|_| self.settings.romanize_lyrics);
+        Some(
+            v_flex()
+                .flex_none()
+                .h(px(96.))
+                .px_12()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w_full()
+                        .font_family(DISPLAY_FONT)
+                        .text_size(px(30.))
+                        .line_height(px(40.))
+                        .text_center()
+                        .truncate()
+                        .child(text),
+                )
+                .children(reading.map(|reading| {
+                    div().max_w_full().text_sm().text_color(p.on_surface_variant).truncate().child(reading)
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The visualiser, covering the whole window: the drawing, with the track
     /// and the style picker along the bottom.
     fn visualizer_view(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2708,12 +2823,18 @@ impl Shell {
 
         // The drawing gets the window minus its padding and the strip below it.
         let viewport = window.viewport_size();
-        let (w, h) = ((f32::from(viewport.width) - 96.).max(120.), (f32::from(viewport.height) - 96. - 88.).max(120.));
+        // What goes above and below the drawing, each with its own switch.
+        let info = self.settings.visual_info.then(|| track.map(|t| self.visual_info(t, p))).flatten();
+        let lyric = if self.settings.visual_lyrics { self.visual_lyric(p) } else { None };
+        let bands = if info.is_some() { 132. } else { 0. } + if lyric.is_some() { 96. } else { 0. };
+        let (w, h) =
+            ((f32::from(viewport.width) - 96.).max(120.), (f32::from(viewport.height) - 96. - 88. - bands).max(120.));
         let drawing = match style {
             Visualizer::AsciiBars | Visualizer::AsciiWave => {
-                // Monospace cells sized to fit the grid: 48 x 18 for bars, and a
-                // finer 96 x 28 for the wave so its line reads as a curve.
-                let (columns, lines) = if style == Visualizer::AsciiBars { (48., 18) } else { (96., 28) };
+                // Monospace cells sized to fit the grid. Bars are 48 bars of two
+                // characters with a gap (143 columns) by 24 rows; the wave is a
+                // 96 x 28 grid so its line reads as a curve.
+                let (columns, lines) = if style == Visualizer::AsciiBars { (143., 24) } else { (96., 28) };
                 let size = (w / columns / 0.6).min(h / lines as f32).clamp(6., 40.);
                 let rows = if style == Visualizer::AsciiBars {
                     crate::visualizer::ascii_bars(&levels, lines)
@@ -2769,7 +2890,9 @@ impl Shell {
             .text_color(p.on_surface)
             // A click anywhere brings the controls back.
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
+            .children(info)
             .child(div().flex_1().min_h_0().p_12().pb_4().child(drawing))
+            .children(lyric)
             .child(
                 // The strip's area always takes its space and listens for the
                 // pointer; the controls inside come and go.
@@ -2831,6 +2954,24 @@ impl Shell {
                             .gap_3()
                             .items_center()
                             .justify_end()
+                            .child(
+                                icon_button("visual-info", IconName::Info, "Track details")
+                                    .selected(self.settings.visual_info)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.visual_info = !this.settings.visual_info;
+                                        this.save_settings();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                icon_button("visual-lyrics", Lucide::MicVocal, "Current lyric line")
+                                    .selected(self.settings.visual_lyrics)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.visual_lyrics = !this.settings.visual_lyrics;
+                                        this.save_settings();
+                                        cx.notify();
+                                    })),
+                            )
                             .child(div().text_xs().text_color(p.on_surface_variant).child(if fullscreen {
                                 "Esc leaves fullscreen"
                             } else {
@@ -3160,6 +3301,19 @@ impl Shell {
                                 cx.notify();
                             }),
                         ),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Fade at the edges",
+                        "Lyrics dissolve at the top and bottom of their panel instead of being cut off.",
+                        Switch::new("lyrics-fade")
+                            .checked(self.settings.lyrics_fade)
+                            .accessibility_label("Fade lyrics at the edges")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.settings.lyrics_fade = *on;
+                                this.save_settings();
+                                cx.notify();
+                            })),
                         p,
                     ))
                     .child(setting_row(
@@ -4349,8 +4503,11 @@ impl Render for Shell {
                 (Some(player), true) => player.recent(),
                 _ => (Vec::new(), 0),
             };
-            let target = crate::visualizer::spectrum(&samples, rate, 48);
-            crate::visualizer::smooth(&mut self.levels, &target);
+            let now = std::time::Instant::now();
+            let seconds = now.duration_since(self.visual_frame).as_secs_f32();
+            self.visual_frame = now;
+            self.analyzer.step(&samples, rate, seconds);
+            self.levels = self.analyzer.levels().to_vec();
             // Blend with the last frame so the line moves instead of jumping.
             let shape = crate::visualizer::waveform(&samples, 96);
             self.wave.resize(96, 0.);
@@ -4360,6 +4517,10 @@ impl Render for Shell {
             if !self.playing && self.levels.iter().any(|l| *l > 0.005) {
                 window.request_animation_frame();
             }
+        }
+        // The visualiser's lyric line needs the lyrics too.
+        if self.visualizer_open && self.settings.visual_lyrics && matches!(self.lyrics, Lyrics::Unloaded) {
+            self.load_lyrics(cx);
         }
         if immersive && self.settings.player_panel == PlayerPanel::Lyrics {
             if matches!(self.lyrics, Lyrics::Unloaded) {
@@ -4479,15 +4640,21 @@ fn single(value: SliderValue) -> f32 {
     }
 }
 
-fn plural(n: usize, noun: &str) -> String {
-    let mut digits = String::new();
+/// A whole number with commas between thousands.
+fn thousands(n: usize) -> String {
     let text = n.to_string();
+    let mut digits = String::new();
     for (i, ch) in text.chars().enumerate() {
         if i > 0 && (text.len() - i) % 3 == 0 {
             digits.push(',');
         }
         digits.push(ch);
     }
+    digits
+}
+
+fn plural(n: usize, noun: &str) -> String {
+    let digits = thousands(n);
     if n == 1 { format!("{digits} {noun}") } else { format!("{digits} {noun}s") }
 }
 

@@ -129,11 +129,17 @@ pub struct Settings {
     /// Fetch lyrics and album covers online when a track's own source has none.
     pub auto_fetch: bool,
     pub visualizer: Visualizer,
+    /// In the visualiser: show the track's name, file type and bitrate.
+    pub visual_info: bool,
+    /// In the visualiser: show the line being sung, for timed lyrics.
+    pub visual_lyrics: bool,
     pub lyrics_size: LyricsSize,
     /// Show a Latin-script reading under Chinese, Japanese and Korean lyrics.
     pub romanize_lyrics: bool,
     /// Print the hiragana reading above kanji in Japanese lyrics.
     pub furigana: bool,
+    /// Fade lyrics out at the top and bottom edges of their panel.
+    pub lyrics_fade: bool,
     /// Draw the played part of the seek bar as a wave.
     pub wavy_seek: bool,
     /// Show albums as a grid (otherwise a list).
@@ -150,9 +156,12 @@ impl Default for Settings {
             player_panel: PlayerPanel::Queue,
             auto_fetch: true,
             visualizer: Visualizer::Bars,
+            visual_info: true,
+            visual_lyrics: true,
             lyrics_size: LyricsSize::Medium,
             romanize_lyrics: true,
             furigana: true,
+            lyrics_fade: true,
             wavy_seek: true,
             albums_grid: true,
         }

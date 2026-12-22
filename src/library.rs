@@ -34,6 +34,12 @@ pub struct Track {
     pub cover: Option<PathBuf>,
     /// Server-side cover id to download into `cover`, for remote sources.
     pub cover_id: Option<String>,
+    /// Audio bitrate in kbit/s, when the source reports it.
+    #[serde(default)]
+    pub bitrate: Option<u32>,
+    /// File type in capitals ("FLAC", "MP3"), when known.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -332,6 +338,8 @@ mod tests {
             added,
             cover: None,
             cover_id: None,
+            bitrate: None,
+            format: None,
         }
     }
 

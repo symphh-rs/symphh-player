@@ -260,6 +260,10 @@ struct Song {
     duration: Option<u32>,
     created: Option<String>,
     cover_art: Option<String>,
+    /// kbit/s.
+    bit_rate: Option<u32>,
+    /// File extension, such as "flac".
+    suffix: Option<String>,
 }
 
 impl Song {
@@ -285,6 +289,8 @@ impl Song {
             added: self.created.as_deref().and_then(parse_iso8601).unwrap_or(0),
             cover,
             cover_id: self.cover_art,
+            bitrate: self.bit_rate.filter(|b| *b > 0),
+            format: self.suffix.map(|s| s.to_uppercase()).filter(|s| !s.is_empty()),
         }
     }
 }
@@ -329,7 +335,8 @@ mod tests {
     fn parses_songs() {
         let json = r#"{"subsonic-response":{"status":"ok","version":"1.16.1","searchResult3":{"song":[
             {"id":"42","title":"Song","artist":"Art","album":"Alb","track":3,"discNumber":2,
-             "duration":215,"created":"2024-03-01T12:00:00.000Z","coverArt":"al-7","isDir":false},
+             "duration":215,"created":"2024-03-01T12:00:00.000Z","coverArt":"al-7","isDir":false,
+             "bitRate":1411,"suffix":"flac"},
             {"id":"43","title":""}
         ]}}}"#;
         let songs = parse_response(json).unwrap().search_result3.unwrap().song;
@@ -342,6 +349,7 @@ mod tests {
         assert_eq!(t.album_artist, "Art");
         assert_eq!(t.added, 1709294400);
         assert_eq!(t.cover_id.as_deref(), Some("al-7"));
+        assert_eq!((t.bitrate, t.format.as_deref()), (Some(1411), Some("FLAC")));
         let bare = it.next().unwrap().into_track("src");
         assert_eq!((bare.title.as_str(), bare.artist.as_str()), ("Untitled", "Unknown artist"));
     }

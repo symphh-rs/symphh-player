@@ -18,7 +18,7 @@ struct Recent {
 }
 
 /// How much recent audio is kept: enough for one spectrum.
-const RECENT: usize = 4096;
+const RECENT: usize = 8192;
 
 /// Passes audio through untouched while copying it (mixed to mono) into `Recent`.
 struct Tap<S> {

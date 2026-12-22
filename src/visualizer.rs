@@ -43,45 +43,159 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
-/// Loudness per frequency band, each 0.0..=1.0, for the newest `WINDOW`
-/// samples. Bands are spaced evenly in pitch from 40 Hz to 16 kHz. Returns
-/// silence when there is not enough audio yet.
-pub fn spectrum(samples: &[f32], rate: u32, bands: usize) -> Vec<f32> {
-    if samples.len() < WINDOW || rate == 0 || bands == 0 {
-        return vec![0.; bands];
-    }
-    let recent = &samples[samples.len() - WINDOW..];
-    // A Hann window keeps a steady tone from smearing across bands.
-    let mut re: Vec<f32> = recent
-        .iter()
-        .enumerate()
-        .map(|(i, s)| s * (0.5 - 0.5 * (2. * PI * i as f32 / (WINDOW - 1) as f32).cos()))
-        .collect();
-    let mut im = vec![0.; WINDOW];
-    fft(&mut re, &mut im);
+/// Lowest and highest frequencies shown. Most of what the ear follows in
+/// music sits between these; going higher leaves the top bars empty.
+const LOW_HZ: f32 = 50.;
+const HIGH_HZ: f32 = 10_000.;
+/// Bars below this read from the longer bass transform, which can tell low notes apart.
+const BASS_HZ: f32 = 100.;
+/// How strongly bars are smoothed over time, 0..1. Higher is calmer.
+const NOISE_REDUCTION: f32 = 0.77;
 
-    let bin_hz = rate as f32 / WINDOW as f32;
-    let (low, high) = (40f32, 16_000f32.min(rate as f32 / 2.));
-    let edge = |i: usize| low * (high / low).powf(i as f32 / bands as f32);
-    (0..bands)
-        .map(|band| {
-            let first = ((edge(band) / bin_hz) as usize).clamp(1, WINDOW / 2 - 1);
-            let last = ((edge(band + 1) / bin_hz) as usize).clamp(first + 1, WINDOW / 2);
-            let peak = (first..last).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt()).fold(0f32, f32::max);
-            // A full-scale tone peaks at WINDOW / 4 after the Hann window.
-            let db = 20. * (peak / (WINDOW as f32 / 4.)).max(1e-6).log10();
-            // Show the top 60 dB.
-            ((db + 60.) / 60.).clamp(0., 1.)
-        })
-        .collect()
+/// Where one bar gets its level from.
+#[derive(Clone, Copy)]
+struct Bar {
+    /// Read the bass transform (twice as long) rather than the main one.
+    bass: bool,
+    /// First and last frequency bins, inclusive.
+    bins: (usize, usize),
+    /// Gain for this bar: boosts higher frequencies, which carry less energy.
+    gain: f32,
 }
 
-/// Move displayed levels towards new ones: quick to rise, slow to fall.
-pub fn smooth(shown: &mut Vec<f32>, target: &[f32]) {
-    shown.resize(target.len(), 0.);
-    for (shown, &target) in shown.iter_mut().zip(target) {
-        let rate = if target > *shown { 0.55 } else { 0.12 };
-        *shown += (target - *shown) * rate;
+/// Turns audio into bar levels the way good bar visualisers do: a longer
+/// transform for bass, bars spaced by pitch, a boost for higher bars, levels
+/// that jump up at once and fall under gravity, and automatic sensitivity
+/// so quiet and loud music both fill the height.
+pub struct Analyzer {
+    rate: u32,
+    bars: Vec<Bar>,
+    /// Levels on screen, 0.0..=1.0.
+    levels: Vec<f32>,
+    /// Per bar: its level before blending (what a fall is judged against),
+    /// the level it is falling from, how long it has been falling, and the
+    /// running sum used for smoothing.
+    before: Vec<f32>,
+    peak: Vec<f32>,
+    fall: Vec<f32>,
+    memory: Vec<f32>,
+    /// Automatic gain, and whether it is still in its quick first ramp.
+    sensitivity: f32,
+    settling: bool,
+}
+
+impl Analyzer {
+    pub fn new(bars: usize) -> Self {
+        Self {
+            rate: 0,
+            bars: Vec::new(),
+            levels: vec![0.; bars],
+            before: vec![0.; bars],
+            peak: vec![0.; bars],
+            fall: vec![0.; bars],
+            memory: vec![0.; bars],
+            sensitivity: 1.,
+            settling: true,
+        }
+    }
+
+    pub fn levels(&self) -> &[f32] {
+        &self.levels
+    }
+
+    /// Work out which bins feed which bar for this sample rate.
+    fn plan(&mut self, rate: u32) {
+        let count = self.levels.len();
+        let high = HIGH_HZ.min(rate as f32 / 2. - 1.);
+        let edge = |n: usize| LOW_HZ * (high / LOW_HZ).powf(n as f32 / count as f32);
+        let mut bars: Vec<Bar> = Vec::with_capacity(count);
+        for n in 0..count {
+            let bass = edge(n) < BASS_HZ;
+            let length = if bass { WINDOW * 2 } else { WINDOW };
+            let bin = |hz: f32| ((hz / rate as f32 * length as f32) as usize).clamp(1, length / 2 - 1);
+            let mut first = bin(edge(n));
+            // Each bar gets bins of its own: never the same ones as the bar before
+            // (when both read the same transform).
+            if let Some(previous) = bars.last().filter(|b| b.bass == bass) {
+                first = first.max(previous.bins.1 + 1);
+            }
+            let last = bin(edge(n + 1)).max(first).min(length / 2 - 1);
+            let first = first.min(last);
+            let width = (last - first + 1) as f32;
+            // A full-scale tone peaks at length / 4 after the Hann window.
+            let gain = edge(n + 1).powf(0.85) / (length as f32).log2() / width / (length as f32 / 4.) * 0.6;
+            bars.push(Bar { bass, bins: (first, last), gain });
+        }
+        self.bars = bars;
+        self.rate = rate;
+    }
+
+    /// Magnitudes of the newest `length` samples (zero-padded at the front if short).
+    fn magnitudes(samples: &[f32], length: usize) -> Vec<f32> {
+        let have = samples.len().min(length);
+        let recent = &samples[samples.len() - have..];
+        let mut re = vec![0.; length];
+        for (i, sample) in recent.iter().enumerate() {
+            let at = length - have + i;
+            // A Hann window keeps a steady tone from smearing across bars.
+            re[at] = sample * (0.5 - 0.5 * (2. * PI * at as f32 / (length - 1) as f32).cos());
+        }
+        let mut im = vec![0.; length];
+        fft(&mut re, &mut im);
+        (0..length / 2).map(|k| re[k].hypot(im[k])).collect()
+    }
+
+    /// Advance one frame. `samples` is the newest audio (empty when nothing
+    /// plays, which lets the bars fall away), `seconds` the time since the last frame.
+    pub fn step(&mut self, samples: &[f32], rate: u32, seconds: f32) -> &[f32] {
+        let silent = rate == 0 || samples.iter().all(|s| *s == 0.);
+        let mut raw = vec![0.; self.levels.len()];
+        if !silent {
+            if rate != self.rate || self.bars.len() != self.levels.len() {
+                self.plan(rate);
+            }
+            let bass = Self::magnitudes(samples, WINDOW * 2);
+            let main = Self::magnitudes(samples, WINDOW);
+            for (value, bar) in raw.iter_mut().zip(&self.bars) {
+                let bins = if bar.bass { &bass } else { &main };
+                *value = bins[bar.bins.0..=bar.bins.1].iter().sum::<f32>() * bar.gain * self.sensitivity;
+            }
+        }
+
+        // Everything is tuned for about 66 frames a second; scale for the real rate.
+        let frames = (1. / seconds.clamp(1. / 240., 1. / 10.)) / 66.;
+        let per_frame = 1. / frames;
+        let gravity = per_frame.powf(2.5) * 2. / NOISE_REDUCTION;
+        let carry = NOISE_REDUCTION / per_frame.powf(0.1);
+        let mut overshoot = false;
+        for n in 0..raw.len() {
+            let mut value = raw[n];
+            // Falling: follow a curve that speeds up, like something dropped.
+            if value < self.before[n] {
+                value = (self.peak[n] * (1. - self.fall[n] * self.fall[n] * gravity)).max(0.);
+                self.fall[n] += 0.028;
+            } else {
+                self.peak[n] = value;
+                self.fall[n] = 0.;
+            }
+            self.before[n] = value;
+            // Blend in what came before, which steadies flicker.
+            value += self.memory[n] * carry;
+            self.memory[n] = value;
+            overshoot |= value > 1.;
+            self.levels[n] = value.min(1.);
+        }
+        // Sensitivity: back off quickly when bars hit the top, creep up otherwise.
+        if overshoot {
+            self.sensitivity *= 1. - 0.02 * per_frame;
+            self.settling = false;
+        } else if !silent {
+            self.sensitivity *= 1. + 0.001 * per_frame;
+            if self.settling {
+                self.sensitivity *= 1. + 0.1 * per_frame;
+            }
+        }
+        &self.levels
     }
 }
 
@@ -153,19 +267,27 @@ pub fn waveform(samples: &[f32], points: usize) -> Vec<f32> {
 }
 
 /// Bars drawn with block characters, `rows` lines tall, top line first.
+///
+/// Each bar is two characters wide with a one-character gap, and its top is
+/// drawn in eighths of a row, so heights move smoothly. Every bar keeps a
+/// thin base line even in silence, so the row of bars is always visible.
 pub fn ascii_bars(levels: &[f32], rows: usize) -> Vec<String> {
     const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     (0..rows)
         .map(|row| {
             // Row 0 is the top; each row covers 1/rows of the height.
             let floor = (rows - 1 - row) as f32;
-            levels
-                .iter()
-                .map(|level| {
-                    let filled = (level * rows as f32 - floor).clamp(0., 1.);
-                    BLOCKS[(filled * 8.).round() as usize]
-                })
-                .collect()
+            let mut line = String::with_capacity(levels.len() * 9);
+            for (n, level) in levels.iter().enumerate() {
+                let eighths = ((level * rows as f32 - floor).clamp(0., 1.) * 8.).round() as usize;
+                let block = BLOCKS[if row == rows - 1 { eighths.max(1) } else { eighths }];
+                line.push(block);
+                line.push(block);
+                if n + 1 < levels.len() {
+                    line.push(' ');
+                }
+            }
+            line
         })
         .collect()
 }
@@ -208,20 +330,66 @@ mod tests {
         (0..WINDOW).map(|i| (2. * PI * hz * i as f32 / rate as f32).sin()).collect()
     }
 
+    /// Run the analyser on a steady signal for a while, as playback would.
+    fn settle(analyzer: &mut Analyzer, samples: &[f32], frames: usize) -> Vec<f32> {
+        for _ in 0..frames {
+            analyzer.step(samples, 44_100, 1. / 60.);
+        }
+        analyzer.levels().to_vec()
+    }
+
+    fn long_tone(hz: f32, amplitude: f32) -> Vec<f32> {
+        (0..WINDOW * 2).map(|i| amplitude * (2. * PI * hz * i as f32 / 44_100.).sin()).collect()
+    }
+
     #[test]
-    fn a_tone_lights_its_own_band() {
-        let levels = spectrum(&tone(1000., 44_100), 44_100, 24);
+    fn a_tone_lights_its_own_bar() {
+        let mut analyzer = Analyzer::new(24);
+        let levels = settle(&mut analyzer, &long_tone(1000., 0.5), 240);
         let loudest = (0..24).max_by(|&a, &b| levels[a].total_cmp(&levels[b])).unwrap();
-        // 1 kHz sits log2(1000/40) / log2(16000/40) = 53.7% of the way up.
-        assert_eq!(loudest, 12);
-        assert!(levels[loudest] > 0.95, "full-scale tone reads near 1: {}", levels[loudest]);
-        assert!(levels[2] < 0.3 && levels[22] < 0.3, "far bands stay low: {levels:?}");
+        // 1 kHz is ln(1000/50) / ln(10000/50) = 56.5% of the way up 24 bars.
+        assert_eq!(loudest, 13);
+        assert!(levels[2] < 0.2 && levels[22] < 0.2, "far bars stay low: {levels:?}");
+    }
+
+    #[test]
+    fn sensitivity_fills_the_height_for_quiet_and_loud() {
+        for amplitude in [0.02, 0.9] {
+            let mut analyzer = Analyzer::new(24);
+            let levels = settle(&mut analyzer, &long_tone(440., amplitude), 600);
+            let top = levels.iter().fold(0f32, |m, v| m.max(*v));
+            assert!(top > 0.7 && top <= 1., "amplitude {amplitude} peaks at {top}");
+        }
+    }
+
+    #[test]
+    fn low_notes_get_separate_bars() {
+        // 55 Hz and 82 Hz (two bass notes) must not peak in the same bar.
+        let peak = |hz: f32| {
+            let mut analyzer = Analyzer::new(48);
+            let levels = settle(&mut analyzer, &long_tone(hz, 0.5), 240);
+            (0..48).max_by(|&a, &b| levels[a].total_cmp(&levels[b])).unwrap()
+        };
+        assert!(peak(55.) < peak(82.));
+    }
+
+    #[test]
+    fn bars_fall_away_in_silence() {
+        let mut analyzer = Analyzer::new(24);
+        settle(&mut analyzer, &long_tone(1000., 0.5), 240);
+        let mut heights = Vec::new();
+        for _ in 0..90 {
+            heights.push(analyzer.step(&[], 0, 1. / 60.)[13]);
+        }
+        assert!(heights.windows(2).all(|w| w[1] <= w[0]), "never rises in silence");
+        assert!(heights[89] < 0.01, "gone within a second and a half: {}", heights[89]);
+        assert!(heights[10] > heights[89]);
     }
 
     #[test]
     fn silence_and_short_input_are_flat() {
-        assert_eq!(spectrum(&vec![0.; WINDOW], 44_100, 8), vec![0.; 8]);
-        assert_eq!(spectrum(&[0.5; 100], 44_100, 8), vec![0.; 8]);
+        let mut analyzer = Analyzer::new(8);
+        assert_eq!(settle(&mut analyzer, &vec![0.; WINDOW], 10), vec![0.; 8]);
         assert_eq!(waveform(&[0.5; 3], 8), vec![0.; 8]);
         // A slow, quiet tone comes out as a clear swing, scaled up to be visible.
         let quiet: Vec<f32> = tone(43., 44_100).iter().map(|v| v * 0.1).collect();
@@ -229,15 +397,6 @@ mod tests {
         assert_eq!(shape.len(), 64);
         let (low, high) = shape.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
         assert!(high > 0.3 && low < -0.3, "{low} {high}");
-    }
-
-    #[test]
-    fn smoothing_rises_fast_and_falls_slow() {
-        let mut shown = vec![0.];
-        smooth(&mut shown, &[1.]);
-        let up = shown[0];
-        smooth(&mut shown, &[0.]);
-        assert!(up > 0.5 && shown[0] > up * 0.8);
     }
 
     #[test]
@@ -258,7 +417,9 @@ mod tests {
 
     #[test]
     fn draws_ascii() {
-        assert_eq!(ascii_bars(&[0., 0.5, 1.], 2), ["  █", " ██"]);
+        // Two characters per bar, a gap between bars, and a base line under a silent bar.
+        assert_eq!(ascii_bars(&[0., 0.5, 1.], 2), ["      ██", "▁▁ ██ ██"]);
+        assert_eq!(ascii_bars(&[0.25], 2), ["  ", "▄▄"]);
         assert_eq!(ascii_wave(&[1., 0., -1.], 3), ["-  ", " \\ ", "  \\"]);
         // A jump across rows is joined up, so the line has no gaps.
         assert_eq!(ascii_wave(&[1., -1., 1.], 4), ["- /", " ||", " ||", " \\ "]);

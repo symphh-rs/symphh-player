@@ -78,11 +78,14 @@ fn read_track(source_id: &str, path: PathBuf) -> Track {
         added,
         cover: None,
         cover_id: None,
+        bitrate: None,
+        format: path.extension().and_then(|e| e.to_str()).map(str::to_uppercase),
     };
 
     match lofty::read_from_path(&path) {
         Ok(file) => {
             track.secs = file.properties().duration().as_secs() as u32;
+            track.bitrate = file.properties().audio_bitrate().filter(|b| *b > 0);
             if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
                 let text = |v: Option<std::borrow::Cow<'_, str>>| {
                     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())

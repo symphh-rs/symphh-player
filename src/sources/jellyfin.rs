@@ -110,7 +110,7 @@ impl Client {
         loop {
             let bytes = self.get(
                 &format!(
-                    "/Items?userId={}&IncludeItemTypes=Audio&Recursive=true&Fields=DateCreated\
+                    "/Items?userId={}&IncludeItemTypes=Audio&Recursive=true&Fields=DateCreated,MediaSources\
                      &SortBy=SortName&StartIndex={}&Limit={PAGE}",
                     encode(&self.user_id),
                     tracks.len(),
@@ -198,6 +198,17 @@ struct Item {
     album_primary_image_tag: Option<String>,
     #[serde(default)]
     image_tags: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    media_sources: Vec<MediaSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct MediaSource {
+    /// Bits per second.
+    bitrate: Option<u64>,
+    /// File type, such as "flac".
+    container: Option<String>,
 }
 
 impl Item {
@@ -212,6 +223,7 @@ impl Item {
             _ if self.image_tags.contains_key("Primary") => Some(self.id.clone()),
             _ => None,
         };
+        let source = self.media_sources.first();
         let cover = cover_id
             .as_ref()
             .and_then(|id| super::cover_path(&format!("jellyfin\n{source_id}\n{id}")).ok());
@@ -229,6 +241,8 @@ impl Item {
             added: self.date_created.as_deref().and_then(parse_iso8601).unwrap_or(0),
             cover,
             cover_id,
+            bitrate: source.and_then(|s| s.bitrate).map(|b| (b / 1000) as u32).filter(|b| *b > 0),
+            format: source.and_then(|s| s.container.clone()).map(|c| c.to_uppercase()).filter(|c| !c.is_empty()),
         }
     }
 }
@@ -263,7 +277,8 @@ mod tests {
         let json = br#"{"Items":[
             {"Id":"i1","Name":"Song","Album":"Alb","AlbumId":"a1","AlbumArtist":"AA","Artists":["One","Two"],
              "IndexNumber":4,"ParentIndexNumber":2,"RunTimeTicks":2150000000,
-             "DateCreated":"2024-03-01T12:00:00.0000000Z","AlbumPrimaryImageTag":"x","ImageTags":{}},
+             "DateCreated":"2024-03-01T12:00:00.0000000Z","AlbumPrimaryImageTag":"x","ImageTags":{},
+             "MediaSources":[{"Bitrate":320000,"Container":"mp3"}]},
             {"Id":"i2","Name":"Solo","ImageTags":{"Primary":"y"}},
             {"Id":"i3"}
         ],"TotalRecordCount":3}"#;
@@ -273,6 +288,7 @@ mod tests {
         assert_eq!((t.title.as_str(), t.artist.as_str(), t.album_artist.as_str()), ("Song", "One, Two", "AA"));
         assert_eq!((t.disc, t.number, t.secs, t.added), (2, 4, 215, 1709294400));
         assert_eq!(t.cover_id.as_deref(), Some("a1"));
+        assert_eq!((t.bitrate, t.format.as_deref()), (Some(320), Some("MP3")));
         let solo = items.next().unwrap().into_track("src");
         assert_eq!(solo.cover_id.as_deref(), Some("i2"));
         assert_eq!(solo.album_artist, "Unknown artist");
