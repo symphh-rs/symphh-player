@@ -7,15 +7,22 @@ folders on your computer, Navidrome and other Subsonic servers, and Jellyfin.
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
-![sympHH's now-playing page with the queue](docs/screenshot.png)
+![sympHH's Home page with a track playing](docs/home.png)
 
-![sympHH's Home page](docs/home.png)
+![The now-playing page in Focus mode](docs/player.png)
+
+![Timed Japanese lyrics with furigana above, a romanised reading below and an English translation](docs/lyrics.png)
+
+![The Ring visualiser around the album cover](docs/ring.png)
+
+![The Line visualiser](docs/line.png)
 
 Music and cover art in the screenshots are provided by
-[NoCopyrightSounds](https://ncs.io).
+[NoCopyrightSounds](https://ncs.io). The lyrics screenshot uses a made-up
+demo song, with its translation from MyMemory.
 
-This is early software. It is developed and tested on Linux; macOS and Windows
-builds are untested.
+This is early software. It is developed and tested on Linux; the Windows build
+is untested and there is no macOS build yet.
 
 ## What it does
 

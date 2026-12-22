@@ -52,6 +52,7 @@ actions!(
         GoTracks,
         GoPlaylists,
         ToggleLike,
+        ToggleTranslation,
         GoAlbums,
         GoArtists,
         GoSources,
@@ -75,7 +76,7 @@ macro_rules! sec {
 }
 
 /// Every shortcut, in the order the Settings page lists them.
-const SHORTCUTS: [(&str, &str); 23] = [
+const SHORTCUTS: [(&str, &str); 24] = [
     ("space", "Play or pause"),
     (sec!("right"), "Next track"),
     (sec!("left"), "Previous track"),
@@ -91,6 +92,7 @@ const SHORTCUTS: [(&str, &str); 23] = [
     ("v", "Open or close the visualiser"),
     ("escape", "Back"),
     ("l", "Like or unlike the playing track"),
+    ("t", "Translate the lyrics to English, or hide the translation"),
     (sec!("1"), "Home"),
     (sec!("2"), "Tracks"),
     (sec!("3"), "Albums"),
@@ -99,6 +101,43 @@ const SHORTCUTS: [(&str, &str); 23] = [
     (sec!("6"), "Sources"),
     (sec!(","), "Settings"),
     (sec!("/"), "Show these shortcuts"),
+];
+
+/// Free services sympHH asks for things, run by other people at their own cost.
+const ABOUT_SERVICES: [(&str, &str, &str); 5] = [
+    ("LRCLIB", "Lyrics, timed and plain, from a free and open database kept up by its community.", "https://lrclib.net"),
+    ("MusicBrainz", "The open music encyclopedia, used to find which release an album is.", "https://musicbrainz.org"),
+    ("Cover Art Archive", "Album covers, a joint project of MusicBrainz and the Internet Archive.", "https://coverartarchive.org"),
+    ("MyMemory", "Machine translation of lyrics, within its free daily allowance.", "https://mymemory.translated.net"),
+    ("GitHub", "Hosts the source code, builds the releases and serves the updates.", "https://github.com/symphh-rs/symphh-player"),
+];
+
+/// The software, data and fonts inside sympHH.
+const ABOUT_BUILT_WITH: [(&str, &str, &str); 13] = [
+    ("GPUI", "The interface framework from the Zed editor.", "https://github.com/zed-industries/gpui"),
+    ("GPUI Kit", "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", "https://github.com/longbridge/gpui-kit"),
+    ("Lucide", "The icons.", "https://lucide.dev"),
+    ("rodio and Symphonia", "Decoding and playing audio.", "https://github.com/RustAudio/rodio"),
+    ("Lofty", "Reading tags and embedded covers from music files.", "https://github.com/Serial-ATA/lofty-rs"),
+    ("Lindera and IPADIC", "Splitting Japanese into words and finding their readings, with the IPA dictionary.", "https://github.com/lindera/lindera"),
+    ("pinyin", "Readings for Chinese lyrics.", "https://github.com/mozillazg/rust-pinyin"),
+    ("material-colors", "Material You colour schemes from an album cover.", "https://github.com/Aiving/material-colors"),
+    ("souvlaki", "Media keys and desktop media controls.", "https://github.com/Sinono3/souvlaki"),
+    ("keepawake", "Keeping the screen on while the visualiser runs.", "https://github.com/segevfiner/keepawake-rs"),
+    ("ureq", "Talking to servers.", "https://github.com/algesten/ureq"),
+    ("Rubik", "The text typeface, by Hubert and Fischer, Meir Sadan and Cyreal.", "https://fonts.google.com/specimen/Rubik"),
+    ("Gabarito", "The display typeface, by Naipe Foundry.", "https://fonts.google.com/specimen/Gabarito"),
+];
+
+/// Where ideas came from, and what sympHH plays from.
+const ABOUT_INSPIRED_BY: [(&str, &str, &str); 7] = [
+    ("Navidrome", "A music server sympHH plays from, and the Subsonic API it speaks.", "https://www.navidrome.org"),
+    ("Jellyfin", "The free media server sympHH plays from.", "https://jellyfin.org"),
+    ("Symphonium", "The idea of one player for every source.", "https://symphonium.app"),
+    ("Feishin", "A desktop player for self-hosted music, and how it finds lyrics.", "https://github.com/jeffvli/feishin"),
+    ("cava", "How a good audio visualiser analyses sound.", "https://github.com/karlstav/cava"),
+    ("end-4 dots-hyprland and iNiR", "Material design on the Linux desktop.", "https://github.com/end-4/dots-hyprland"),
+    ("NoCopyrightSounds", "The music in the screenshots.", "https://ncs.io"),
 ];
 
 /// Register the shortcuts. Plain keys are off while typing in a text field;
@@ -127,6 +166,7 @@ pub fn bind_keys(cx: &mut App) {
         bind("v", Box::new(ToggleVisualizer), idle),
         bind("escape", Box::new(GoBack), idle),
         bind("l", Box::new(ToggleLike), idle),
+        bind("t", Box::new(ToggleTranslation), idle),
         bind(sec!("1"), Box::new(GoHome), always),
         bind(sec!("2"), Box::new(GoTracks), always),
         bind(sec!("3"), Box::new(GoAlbums), always),
@@ -661,7 +701,7 @@ impl Shell {
             results_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
             player,
-            media: Media::open(),
+            media: Media::open(window),
             media_second: 0,
             queue: Vec::new(),
             queue_rev: 0,
@@ -4040,6 +4080,71 @@ impl Shell {
             )
     }
 
+    /// Settings > About: what this is, and thanks to everything it stands on.
+    fn about_tab(&self, p: Palette, _cx: &mut Context<Self>) -> AnyElement {
+        let card = |title: &'static str| {
+            v_flex()
+                .p_5()
+                .gap_4()
+                .rounded(px(16.))
+                .bg(p.surface_container_low)
+                .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
+        };
+        // One thank-you: a name that opens its site, and what sympHH owes it.
+        let thanks = |n: usize, group: &'static str, (name, what, url): (&'static str, &'static str, &'static str)| {
+            h_flex()
+                .gap_6()
+                .items_start()
+                .child(
+                    div()
+                        .id((group, n))
+                        .w(px(200.))
+                        .flex_none()
+                        .text_color(p.primary)
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(move |_, _, cx| cx.open_url(url))
+                        .child(name),
+                )
+                .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).child(what))
+        };
+        let group = |title: &'static str, id: &'static str, rows: &[(&'static str, &'static str, &'static str)]| {
+            card(title).children(rows.iter().enumerate().map(|(n, row)| thanks(n, id, *row)))
+        };
+        v_flex()
+            .gap_4()
+            .child(
+                card("sympHH")
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .items_center()
+                            .child(logo(px(56.), p))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().child(format!("Version {}", crate::update::CURRENT)))
+                                    .child(div().text_sm().text_color(p.on_surface_variant).child(
+                                        "A music player for local folders, Navidrome and other Subsonic servers, \
+                                         and Jellyfin. Free software under the GNU General Public License, version 3.",
+                                    )),
+                            ),
+                    )
+                    .child(h_flex().child(
+                        Button::new("about-source")
+                            .outline()
+                            .rounded(ButtonRounded::Size(px(20.)))
+                            .label("Source code and releases")
+                            .on_click(|_, _, cx| cx.open_url("https://github.com/symphh-rs/symphh-player")),
+                    )),
+            )
+            .child(group("Thanks to the free services", "thanks-service", &ABOUT_SERVICES))
+            .child(group("Built with", "thanks-built", &ABOUT_BUILT_WITH))
+            .child(group("Inspired by", "thanks-inspired", &ABOUT_INSPIRED_BY))
+            .into_any_element()
+    }
+
     /// The Add to playlist dialog: pick a playlist, or name a new one.
     fn playlist_picker(&self, tracks: &[usize], p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let what = match tracks {
@@ -4211,7 +4316,7 @@ impl Shell {
             .child(
                 v_flex().gap_4().child(headline("Settings")).child(h_flex().child(segmented(
                     "settings-tab",
-                    &["Appearance", "Playback", "Lyrics", "Library", "Shortcuts"],
+                    &["Appearance", "Playback", "Lyrics", "Library", "Shortcuts", "About"],
                     tab,
                     cx.listener(|this, picked: &Vec<usize>, _, cx| {
                         this.settings_tab = picked.first().copied().unwrap_or(0);
@@ -4496,6 +4601,7 @@ impl Shell {
                     p,
                 ))
             }))
+            .children((tab == 5).then(|| self.about_tab(p, cx)))
             .children((tab == 4).then(|| {
                 card("Keyboard shortcuts").child(v_flex().gap_3().children(SHORTCUTS.iter().map(|(keys, what)| {
                     h_flex()
@@ -5812,6 +5918,7 @@ impl Render for Shell {
             .on_action(cx.listener(move |this, _: &GoHome, window, cx| home(this, window, cx)))
             .on_action(cx.listener(move |this, _: &GoTracks, window, cx| all_tracks(this, window, cx)))
             .on_action(cx.listener(move |this, _: &GoPlaylists, window, cx| playlists(this, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleTranslation, _, cx| this.toggle_translation(false, cx)))
             .on_action(cx.listener(|this, _: &ToggleLike, _, cx| {
                 if let Some(key) = this.current().map(|t| t.key()) {
                     this.toggle_like(key, cx);

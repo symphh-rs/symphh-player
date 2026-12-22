@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+// A released Windows build is a window, not a console program.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod assets;
@@ -49,7 +51,7 @@ fn main() {
             material::set_source(settings.palette, settings.color_style, settings.theme, None, cx);
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1200.), px(800.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, window_size(), cx)),
                 window_min_size: Some(size(px(960.), px(600.))),
                 app_id: Some("symphh".into()),
                 titlebar: Some(TitlebarOptions {
@@ -61,4 +63,16 @@ fn main() {
             gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| app::Shell::new(settings, window, cx)))
                 .detach_and_log_err(cx);
         });
+}
+
+/// The size the window opens at. Development builds can set another with
+/// `SYMPHH_WINDOW=1920x1080`, for taking screenshots.
+fn window_size() -> Size<Pixels> {
+    #[cfg(debug_assertions)]
+    if let Some((w, h)) = std::env::var("SYMPHH_WINDOW").ok().as_deref().and_then(|v| v.split_once('x')) {
+        if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+            return size(px(w), px(h));
+        }
+    }
+    size(px(1200.), px(800.))
 }

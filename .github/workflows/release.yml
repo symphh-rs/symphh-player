@@ -15,6 +15,13 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Build an existing tag again, for example after fixing this workflow:
+  #   gh workflow run release.yml -f tag=v0.0.2
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The version tag to build, such as v0.0.2
+        required: true
 
 permissions:
   contents: write
@@ -22,14 +29,16 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   GH_TOKEN: ${{ github.token }}
-  TAG: ${{ github.ref_name }}
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
     name: Create the release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Check the tag matches Cargo.toml
         run: |
@@ -62,11 +71,13 @@ jobs:
             # The oldest runner, so the build works on older distributions too.
             os: ubuntu-22.04
           - name: macos-arm64
-            os: macos-14
+            os: macos-latest
           - name: windows-x86_64
             os: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
 

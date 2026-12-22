@@ -1,7 +1,7 @@
 //! Tells the operating system what is playing, and takes its media commands:
 //! MPRIS on Linux (desktop shells, lock screens, `playerctl`, media keys),
-//! Now Playing on macOS. On Windows it needs the window handle, which is not
-//! wired up yet, so it stays off there.
+//! Now Playing on macOS, and the system media controls on Windows, which are
+//! tied to the app's window and so need its handle.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
@@ -16,11 +16,27 @@ pub struct Media {
     events: Receiver<MediaControlEvent>,
 }
 
+/// The window's Win32 handle. `None` on other systems, which don't need one.
+fn native_window(window: &gpui_kit::Window) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as *mut std::ffi::c_void),
+        _ => None,
+    }
+}
+
 impl Media {
     /// Register with the system. `None` when the platform has no such service
     /// (or it is unreachable); the app works the same without it.
-    pub fn open() -> Option<Self> {
-        let config = PlatformConfig { display_name: "sympHH", dbus_name: "symphh", hwnd: None };
+    pub fn open(window: &gpui_kit::Window) -> Option<Self> {
+        let hwnd = native_window(window);
+        // On Windows the library insists on a window handle and panics
+        // without one; do without media controls instead.
+        if cfg!(windows) && hwnd.is_none() {
+            log::warn!("media controls: no window handle");
+            return None;
+        }
+        let config = PlatformConfig { display_name: "sympHH", dbus_name: "symphh", hwnd };
         let mut controls = MediaControls::new(config).inspect_err(|e| log::warn!("media controls: {e:?}")).ok()?;
         let (tx, events) = channel();
         controls
