@@ -59,6 +59,8 @@ pub enum Visualizer {
     Bars,
     Line,
     Fill,
+    /// The sound's own waveform, vibrating around a centre line.
+    Wave,
     /// A closed curve around the cover.
     Ring,
     /// Separate spokes around the cover.

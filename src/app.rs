@@ -375,6 +375,8 @@ pub struct Shell {
     settings_tab: usize,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
     levels: Vec<f32>,
+    /// The Wave style's layers, one after another, eased from frame to frame.
+    wave: Vec<f32>,
     analyzer: crate::visualizer::Analyzer,
     /// When the visualiser last advanced, to know how much time a frame covers.
     visual_frame: std::time::Instant,
@@ -415,6 +417,8 @@ pub struct Shell {
     cover_epoch: u64,
     /// Volume to return to when unmuting.
     muted: Option<f32>,
+    /// Which of the player page's volume and speed pills the pointer is over.
+    open_pill: Option<&'static str>,
     /// Clock for the seek bar's wave animation.
     started_at: std::time::Instant,
     /// Where the now-playing page's seek bar was last painted.
@@ -538,6 +542,10 @@ impl Shell {
             cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
                 let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
                 this.apply_volume(single(*v));
+                // Moving the slider by hand ends a mute.
+                if single(*v) > 0. {
+                    this.muted = None;
+                }
                 cx.notify();
             }),
         ];
@@ -595,6 +603,7 @@ impl Shell {
             visual_controls_until: std::time::Instant::now(),
             settings_tab: 0,
             levels: vec![0.; 48],
+            wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
             analyzer: crate::visualizer::Analyzer::new(48),
             visual_frame: std::time::Instant::now(),
             visual_turn: 0.,
@@ -616,6 +625,7 @@ impl Shell {
             mode_epoch: 0,
             cover_epoch: 0,
             muted: None,
+            open_pill: None,
             started_at: std::time::Instant::now(),
             page_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             bar_seek_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -2232,6 +2242,16 @@ impl Shell {
         self.set_volume(now + delta, window, cx);
     }
 
+    /// Step to the next speed preset, wrapping round to the slowest.
+    fn step_speed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const PRESETS: [f32; 5] = [0.75, 1., 1.25, 1.5, 2.];
+        let now = self.settings.playback.speed;
+        let next = PRESETS.into_iter().find(|preset| *preset > now + 0.001).unwrap_or(PRESETS[0]);
+        self.settings.playback.speed = next;
+        self.speed_slider.update(cx, |slider, cx| slider.set_value(next, window, cx));
+        self.playback_changed(true, cx);
+    }
+
     fn toggle_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.muted.take() {
             Some(before) => self.set_volume(before, window, cx),
@@ -2819,9 +2839,10 @@ impl Shell {
         // header above it and the text and controls below.
         let (pane_w, pane_h) = self.pane;
         let side = if panel == PlayerPanel::None { pane_w } else { (pane_w * 0.42).clamp(384., 760.) };
-        // Below the cover: text 84, seek 44, controls 56, three 16 gaps, 24 padding = 256.
-        // Reserving 320 keeps a clear margin under the controls in every mode.
-        let art = (side - 64.).min(pane_h - 72. - 320.).clamp(200., 640.);
+        // Below the cover: text 84, seek 44, controls 56, volume and speed 40,
+        // four 16 gaps, 24 padding = 312. Reserving 360 keeps a clear margin
+        // under the controls in every mode.
+        let art = (side - 64.).min(pane_h - 72. - 360.).clamp(200., 640.);
         let source = self.source(&track.source_id).map(|s| s.label());
         let back = self.before_player.clone();
         let epoch = self.mode_epoch;
@@ -2878,9 +2899,68 @@ impl Shell {
                             cx.notify();
                         }),
                     ))
-                    .when_some(source, |d, label| d.child(chip(label, p)))
-                    .child(Icon::new(Lucide::Volume2).small().text_color(p.on_surface_variant))
-                    .child(div().w(px(128.)).child(Slider::new(&self.volume).accessibility_label("Volume"))),
+                    .when_some(source, |d, label| d.child(chip(label, p))),
+            );
+
+        // Volume and speed sit under the transport as two small pills. Each
+        // shows its value; hovering one slides its slider out, and pressing
+        // its button mutes, or steps to the next speed.
+        let volume = single(self.volume.read(cx).value());
+        let speed = self.settings.playback.speed;
+        let open = self.open_pill;
+        let pill = |id: &'static str| {
+            h_flex()
+                .id(id)
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.open_pill = Some(id);
+                    } else if this.open_pill == Some(id) {
+                        this.open_pill = None;
+                    }
+                    cx.notify();
+                }))
+                .h(px(40.))
+                .px_1()
+                .gap_1()
+                .items_center()
+                .rounded(px(20.))
+                .hover(|s| s.bg(p.surface_container_high))
+        };
+        let value = |text: String| div().w(px(48.)).text_sm().text_center().text_color(p.on_surface_variant).child(text);
+        let reveal = |group: &'static str, slider: Slider| {
+            (open == Some(group)).then(|| div().w(px(120.)).mx(px(6.)).child(slider))
+        };
+        let extras = h_flex()
+            .w(px(art))
+            .justify_between()
+            .items_center()
+            .child(
+                pill("page-volume")
+                    .child(
+                        icon_button(
+                            "page-mute",
+                            if volume <= 0. { Lucide::VolumeX } else { Lucide::Volume2 },
+                            if self.muted.is_some() { "Unmute" } else { "Mute" },
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
+                    )
+                    .child(value(if self.muted.is_some() {
+                        "Muted".to_string()
+                    } else {
+                        format!("{:.0}%", volume * 100.)
+                    }))
+                    .children(reveal("page-volume", Slider::new(&self.volume).accessibility_label("Volume"))),
+            )
+            .child(
+                // Mirrored, so this one opens towards the middle too.
+                pill("page-speed")
+                    .children(reveal("page-speed", Slider::new(&self.speed_slider).accessibility_label("Speed")))
+                    .child(value(format!("{speed:.2}×")))
+                    .child(
+                        icon_button("page-speed-step", Lucide::Gauge, "Next speed preset")
+                            .selected((speed - 1.).abs() > 0.001)
+                            .on_click(cx.listener(|this, _, window, cx| this.step_speed(window, cx))),
+                    ),
             );
 
         let player = v_flex()
@@ -3002,6 +3082,7 @@ impl Shell {
                             })),
                     ),
             )
+            .child(extras)
             // Entering the page, the player rises from where the bottom bar was.
             .with_animation(
                 ("player-rise", epoch),
@@ -3477,10 +3558,11 @@ impl Shell {
     /// The visualiser, covering the whole window: the drawing, with the track
     /// and the style picker along the bottom.
     fn visualizer_view(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        const STYLES: [(Visualizer, &str); 7] = [
+        const STYLES: [(Visualizer, &str); 8] = [
             (Visualizer::Bars, "Bars"),
             (Visualizer::Line, "Line"),
             (Visualizer::Fill, "Fill"),
+            (Visualizer::Wave, "Wave"),
             (Visualizer::Ring, "Ring"),
             (Visualizer::RingBands, "Spokes"),
             (Visualizer::AsciiBars, "ASCII bars"),
@@ -3489,7 +3571,7 @@ impl Shell {
         let style = self.settings.visualizer;
         let labels: Vec<&'static str> = STYLES.iter().map(|(_, label)| *label).collect();
         let picked = STYLES.iter().position(|(s, _)| *s == style).unwrap_or(0);
-        let levels = self.levels.clone();
+        let levels = if style == Visualizer::Wave { self.wave.clone() } else { self.levels.clone() };
         let moving = self.playing && !self.loading;
         let track = self.current();
         let fullscreen = window.is_fullscreen();
@@ -5233,7 +5315,11 @@ impl Shell {
                     .items_center()
                     .when_some(source, |d, label| d.child(chip(label, p)))
                     .child(Icon::new(Lucide::Volume2).small().text_color(p.on_surface_variant))
-                    .child(div().w(px(112.)).child(Slider::new(&self.volume).accessibility_label("Volume"))),
+                    // The now-playing page has its own volume slider, and two
+                    // sliders drawn from one state fight over where it is.
+                    .child(div().w(px(112.)).when(self.view != View::Player, |d| {
+                        d.child(Slider::new(&self.volume).accessibility_label("Volume"))
+                    })),
             )
     }
 }
@@ -5294,13 +5380,25 @@ impl Render for Shell {
             self.visual_frame = now;
             self.analyzer.step(&samples, rate, seconds);
             self.levels = self.analyzer.levels().to_vec();
+            if self.settings.visualizer == Visualizer::Wave {
+                // Each layer eases towards its newest waveform at its own pace,
+                // and all of them settle back to a flat line when paused.
+                for (layer, shown) in WAVE_LAYERS.iter().zip(self.wave.chunks_mut(WAVE_POINTS)) {
+                    let target =
+                        crate::visualizer::scope_layer(&samples, WAVE_POINTS, layer.span, layer.back, layer.lock);
+                    let pull = 1. - (-seconds.min(0.1) * layer.pull).exp();
+                    for (shown, new) in shown.iter_mut().zip(target) {
+                        *shown += (new * layer.gain - *shown) * pull;
+                    }
+                }
+            }
             // The ring turns while music plays: a full turn about every 50 seconds,
             // a little quicker when the music is loud.
             if self.playing {
                 let energy = self.levels.iter().sum::<f32>() / self.levels.len().max(1) as f32;
                 self.visual_turn = (self.visual_turn + seconds.min(0.1) * (0.08 + 0.25 * energy)) % std::f32::consts::TAU;
             }
-            if !self.playing && self.levels.iter().any(|l| *l > 0.005) {
+            if !self.playing && self.levels.iter().chain(&self.wave).any(|l| l.abs() > 0.005) {
                 window.request_animation_frame();
             }
         }
@@ -5475,6 +5573,33 @@ fn headline_text(text: String) -> Div {
     div().font_family(DISPLAY_FONT).text_size(px(32.)).line_height(px(40.)).truncate().child(text)
 }
 
+/// How many points each layer of the Wave style has.
+const WAVE_POINTS: usize = 256;
+
+/// One waveform of the Wave style.
+struct WaveLayer {
+    /// How many samples it shows, and how far back from the newest they end.
+    span: usize,
+    back: usize,
+    /// Held still on a zero crossing, or left to run free.
+    lock: bool,
+    /// Height against the main wave; negative draws it upside down.
+    gain: f32,
+    /// How quickly it follows the sound; higher is twitchier.
+    pull: f32,
+    stroke: f32,
+    opacity: f32,
+}
+
+/// The main wave first, then looser ones behind it: a jittery close-up, an
+/// upside-down echo of a moment ago, and a tall, faint, fast one.
+const WAVE_LAYERS: [WaveLayer; 4] = [
+    WaveLayer { span: 2048, back: 0, lock: true, gain: 0.8, pull: 28., stroke: 3., opacity: 1. },
+    WaveLayer { span: 1024, back: 0, lock: false, gain: 1., pull: 70., stroke: 2., opacity: 0.7 },
+    WaveLayer { span: 2048, back: 2048, lock: true, gain: -0.9, pull: 18., stroke: 2., opacity: 0.5 },
+    WaveLayer { span: 512, back: 700, lock: false, gain: 1.3, pull: 90., stroke: 1.5, opacity: 0.35 },
+];
+
 /// Draw one of the drawn (non-ASCII) visualiser styles into `bounds`.
 fn paint_visualizer(
     style: Visualizer,
@@ -5526,6 +5651,25 @@ fn paint_visualizer(
             }
             if let Ok(path) = line.build() {
                 window.paint_path(path, p.primary);
+            }
+        }
+        Visualizer::Wave => {
+            // Here `levels` holds the layers' waveforms, -1.0..=1.0 around the
+            // middle, one after another. The faint ones are drawn first.
+            let mid = top + height / 2.;
+            let rest = Bounds::new(at(left, mid - 0.5), size(px(width), px(1.)));
+            window.paint_quad(fill(rest, p.outline_variant));
+            let colours = [p.primary, p.on_secondary_container, p.on_surface_variant, p.primary];
+            for (n, (layer, wave)) in WAVE_LAYERS.iter().zip(levels.chunks(WAVE_POINTS)).enumerate().rev() {
+                let mut line = PathBuilder::stroke(px(layer.stroke));
+                for (i, value) in wave.iter().enumerate() {
+                    let x = left + width * i as f32 / (wave.len() - 1).max(1) as f32;
+                    let to = at(x, mid - value.clamp(-1., 1.) * (height / 2. - 4.));
+                    if i == 0 { line.move_to(to) } else { line.line_to(to) }
+                }
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, colours[n % colours.len()].opacity(layer.opacity));
+                }
             }
         }
         Visualizer::Ring | Visualizer::RingBands => {

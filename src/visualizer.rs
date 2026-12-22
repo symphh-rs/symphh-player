@@ -291,6 +291,51 @@ pub fn ascii_wave(wave: &[f32], rows: usize) -> Vec<String> {
     grid.into_iter().map(|line| line.into_iter().collect()).collect()
 }
 
+/// The waveform an oscilloscope would show: `points` values in -1.0..=1.0
+/// from the newest audio. The stretch shown always starts where the sound
+/// crosses zero going up, so a steady note stands still instead of sliding.
+#[cfg(test)]
+pub fn scope(samples: &[f32], points: usize) -> Vec<f32> {
+    scope_layer(samples, points, 2048, 0, true)
+}
+
+/// One waveform for the Wave style: `span` samples ending `back` samples
+/// before the newest. With `lock` the stretch starts on an upward zero
+/// crossing and holds still; without it the wave runs free and jitters.
+pub fn scope_layer(samples: &[f32], points: usize, span: usize, back: usize, lock: bool) -> Vec<f32> {
+    if points == 0 || span == 0 || samples.len() < span * 2 + back {
+        return vec![0.; points];
+    }
+    let end = samples.len() - back;
+    let recent = &samples[end - span * 2..end];
+    // Look for the crossing in a smoothed copy, so hiss doesn't trigger it.
+    const BLUR: usize = 48;
+    let mut start = if lock { 0 } else { span };
+    if lock && span > BLUR {
+        let blurred = |i: usize| recent[i..i + BLUR].iter().sum::<f32>();
+        let mut before = blurred(0);
+        for i in 1..span - BLUR {
+            let now = blurred(i);
+            if before <= 0. && now > 0. {
+                start = i + BLUR / 2;
+                break;
+            }
+            before = now;
+        }
+    }
+    let shown = &recent[start..start + span];
+    let bucket = span as f32 / points as f32;
+    (0..points)
+        .map(|i| {
+            let from = ((i as f32 * bucket) as usize).min(span - 1);
+            let to = (((i + 1) as f32 * bucket) as usize).clamp(from + 1, span);
+            let mean = shown[from..to].iter().sum::<f32>() / (to - from) as f32;
+            // Lift quiet music, and round off the peaks instead of clipping them.
+            (mean * 2.2).tanh()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +427,25 @@ mod tests {
         // A jump across rows is joined up, so the line has no gaps.
         assert_eq!(ascii_wave(&[1., -1., 1.], 4), ["- /", " ||", " ||", " \\ "]);
         assert_eq!(ascii_wave(&[0., 0.], 3), ["  ", "--", "  "]);
+    }
+
+    #[test]
+    fn scope_is_flat_for_silence_and_short_input() {
+        assert_eq!(scope(&vec![0.; 8192], 64), vec![0.; 64]);
+        assert_eq!(scope(&[0.5; 100], 64), vec![0.; 64]);
+    }
+
+    #[test]
+    fn scope_holds_a_steady_note_still() {
+        // The same tone captured at two different moments draws the same shape.
+        let tone = |shift: usize| -> Vec<f32> {
+            (0..8192).map(|i| ((i + shift) as f32 * 220. * std::f32::consts::TAU / 44_100.).sin() * 0.5).collect()
+        };
+        let (a, b) = (scope(&tone(0), 128), scope(&tone(57), 128));
+        assert_eq!(a.len(), 128);
+        assert!(a.iter().all(|v| v.abs() <= 1.));
+        assert!(a.iter().any(|v| v.abs() > 0.5), "the wave should be clearly visible");
+        let apart = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0., f32::max);
+        assert!(apart < 0.08, "shapes differ by {apart}");
     }
 }

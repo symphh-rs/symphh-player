@@ -20,6 +20,8 @@ gpui_kit::assets::icon_assets!(
         Repeat1,
         Timer,
         Volume2,
+        VolumeX,
+        Gauge,
         ListStart,
         Languages,
         ListMusic,
