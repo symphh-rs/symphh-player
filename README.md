@@ -5,7 +5,12 @@ folders on your computer, Navidrome and other Subsonic servers, and Jellyfin.
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
-![symphh's now-playing page](docs/screenshot.png)
+![symphh's now-playing page with the queue](docs/screenshot.png)
+
+![symphh's Home page](docs/home.png)
+
+Music and cover art in the screenshots are provided by
+[NoCopyrightSounds](https://ncs.io).
 
 This is early software. It is developed and tested on Linux; macOS and Windows
 builds are untested.
