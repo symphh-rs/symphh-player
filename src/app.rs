@@ -14,7 +14,7 @@ use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMo
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, v_flex,
@@ -2174,6 +2174,24 @@ impl Shell {
         cx.notify();
     }
 
+    /// Play a set of tracks in random order, starting from a random one.
+    fn shuffle_all(&mut self, tracks: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.shuffle = true;
+        let start = self.random(tracks.len());
+        self.play(tracks, start, window, cx);
+    }
+
+    /// Queue every track of a set that isn't in the queue yet, keeping what
+    /// is playing: right after the current track, or at the end.
+    fn enqueue_rest(&mut self, tracks: Vec<usize>, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let queued: std::collections::HashSet<TrackKey> = self.queue.iter().map(Track::key).collect();
+        let rest = tracks.into_iter().filter(|&i| !queued.contains(&self.library.tracks[i].key())).collect();
+        self.enqueue(rest, next, window, cx);
+    }
+
     fn album_tracks(&self, album: usize) -> Vec<usize> {
         self.library.albums[album].tracks.clone()
     }
@@ -4261,13 +4279,45 @@ impl Shell {
                     .collect::<Vec<_>>()
             }),
         );
+        let shell = cx.entity().downgrade();
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.))).disabled(count == 0);
+        let actions = h_flex()
+            .flex_none()
+            .px_8()
+            .pb_4()
+            .gap_2()
+            .child(
+                pill("play-all").primary().icon(Icon::new(IconName::Play)).label("Play all").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.shuffle = false;
+                        this.play(this.track_view.clone(), 0, window, cx)
+                    },
+                )),
+            )
+            .child(pill("shuffle-all").icon(Icon::new(Lucide::Shuffle)).label("Shuffle all").on_click(cx.listener(
+                |this, _, window, cx| this.shuffle_all(this.track_view.clone(), window, cx),
+            )))
+            .child(pill("add-all").icon(Icon::new(Lucide::ListStart)).label("Add all").dropdown_menu(
+                move |menu, _, _| {
+                    menu.item(menu_item(
+                        &shell,
+                        "Play next",
+                        Rc::new(|this, w, cx| this.enqueue_rest(this.track_view.clone(), true, w, cx)),
+                    ))
+                    .item(menu_item(
+                        &shell,
+                        "Add to end of queue",
+                        Rc::new(|this, w, cx| this.enqueue_rest(this.track_view.clone(), false, w, cx)),
+                    ))
+                },
+            ));
         list_page()
             .child(
                 h_flex()
                     .flex_none()
                     .px_8()
                     .pt_8()
-                    .pb_4()
+                    .pb_3()
                     .gap_4()
                     .items_end()
                     .justify_between()
@@ -4295,6 +4345,7 @@ impl Shell {
                         }),
                     )),
             )
+            .child(actions)
             .child(scrolling_list(list, &self.tracks_scroll))
             .into_any_element()
     }
