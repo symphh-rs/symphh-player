@@ -3323,11 +3323,26 @@ impl Shell {
         let rate = self.player.as_ref().map(|player| player.recent().1).filter(|rate| *rate > 0);
         let source = self.source(&track.source_id).map(|s| s.label().to_string());
         let length = (track.secs > 0).then(|| format_time(track.secs));
+        // The circular styles already show the cover in their middle; the
+        // others get it here, at the right end of the band.
+        let circular = matches!(self.settings.visualizer, Visualizer::Ring | Visualizer::RingBands);
+        let art_size = self.visual_info_height() - 48.;
+        let art = (!circular).then(|| cover(track.cover.as_ref(), &track.album, px(art_size), px(16.)));
+        let frame = |text: Div| {
+            h_flex()
+                .flex_none()
+                .h(px(self.visual_info_height()))
+                .px_12()
+                .pt_8()
+                .gap_8()
+                .items_start()
+                .child(text)
+                .children(art)
+                .into_any_element()
+        };
         let band = v_flex()
-            .flex_none()
-            .h(px(self.visual_info_height()))
-            .px_12()
-            .pt_8()
+            .flex_1()
+            .min_w_0()
             .gap_1()
             .child(
                 div()
@@ -3348,8 +3363,7 @@ impl Shell {
 
         if self.settings.visual_info_pills {
             let facts: Vec<String> = [track.quality(rate), length, source].into_iter().flatten().collect();
-            return band
-                .child(h_flex().gap_4().items_center().child(credit).child(
+            return frame(band.child(h_flex().gap_4().items_center().child(credit).child(
                     h_flex().flex_none().gap_2().children(facts.into_iter().map(|fact| {
                         div()
                             .h(px(26.))
@@ -3363,8 +3377,7 @@ impl Shell {
                             .text_color(p.on_secondary_container)
                             .child(fact)
                     })),
-                ))
-                .into_any_element();
+                )));
         }
 
         // One line of capitals in the display face: the facts bold, the
@@ -3394,7 +3407,7 @@ impl Shell {
                     .child(aside.join("  ·  ")),
             );
         }
-        band.child(credit).child(readout).into_any_element()
+        frame(band.child(credit).child(readout))
     }
 
     /// Height of the lyric band: taller when a translation line is on.
