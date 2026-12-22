@@ -20,7 +20,7 @@ impl Media {
     /// Register with the system. `None` when the platform has no such service
     /// (or it is unreachable); the app works the same without it.
     pub fn open() -> Option<Self> {
-        let config = PlatformConfig { display_name: "symphh", dbus_name: "symphh", hwnd: None };
+        let config = PlatformConfig { display_name: "sympHH", dbus_name: "symphh", hwnd: None };
         let mut controls = MediaControls::new(config).inspect_err(|e| log::warn!("media controls: {e:?}")).ok()?;
         let (tx, events) = channel();
         controls

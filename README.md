@@ -1,13 +1,15 @@
-# symphh
+<img src="assets/symphh.svg" alt="" width="96" align="right">
+
+# sympHH
 
 A Material-style desktop music player that plays from several sources at once:
 folders on your computer, Navidrome and other Subsonic servers, and Jellyfin.
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
-![symphh's now-playing page with the queue](docs/screenshot.png)
+![sympHH's now-playing page with the queue](docs/screenshot.png)
 
-![symphh's Home page](docs/home.png)
+![sympHH's Home page](docs/home.png)
 
 Music and cover art in the screenshots are provided by
 [NoCopyrightSounds](https://ncs.io).
@@ -40,6 +42,31 @@ builds are untested.
 - **Keyboard shortcuts** for everything common. Press Ctrl+/ in the app to
   list them.
 
+## Install
+
+Download the installer for your system from the
+[latest release](https://github.com/symphh-rs/symphh-player/releases).
+
+- **Linux** (x86_64): unpack the `.tar.gz` and run `./install.sh`. It
+  installs for your user only, into `~/.local`, and adds sympHH to the
+  applications menu. `./install.sh --uninstall` removes it.
+- **Windows** (x86_64): run the `-setup.exe`. It installs for your user only
+  and needs no administrator rights.
+- **macOS** (Apple silicon): open the `.dmg` and drag sympHH to Applications.
+  The app is not signed with an Apple developer certificate, so the first
+  time you have to right-click it and choose Open.
+
+### Updates
+
+An installed copy updates itself. When it starts it asks GitHub for the
+newest release, downloads the new program file in the background, checks it
+against the release's SHA-256 list, and swaps it in the next time sympHH
+starts — or right away if you press **Restart to update**. Turn this off
+under **Settings → Library → Update automatically**.
+
+A copy that can't replace its own file (one built from source, or installed
+somewhere your user can't write) only tells you a newer version exists.
+
 ## Build and run
 
 You need a recent stable Rust toolchain. On Linux you also need the usual
@@ -63,7 +90,7 @@ Open **Sources** and choose **Add folder** or **Add server**.
 
 ## Things that go online
 
-Besides your own servers, symphh can contact these outside services.
+Besides your own servers, sympHH can contact these outside services.
 
 With **Settings → Library → Fetch missing lyrics and covers** (on by default):
 
@@ -72,6 +99,12 @@ With **Settings → Library → Fetch missing lyrics and covers** (on by default
 - [MusicBrainz](https://musicbrainz.org) and the
   [Cover Art Archive](https://coverartarchive.org) for album covers, sending
   an album's artist and title.
+
+With **Settings → Library → Update automatically** (on by default):
+
+- [GitHub](https://github.com/symphh-rs/symphh-player/releases) for the list
+  of releases and the update itself. Nothing about you or your library is
+  sent.
 
 Only when you press **Translate to English** on the lyrics panel:
 
@@ -89,7 +122,7 @@ and cached covers are in `~/.cache/symphh`.
 
 ## Licence
 
-symphh is licensed under the GNU General Public License, version 3. See
+sympHH is licensed under the GNU General Public License, version 3. See
 [LICENSE](LICENSE).
 
 The bundled Rubik and Gabarito fonts are licensed under the SIL Open Font

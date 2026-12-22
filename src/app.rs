@@ -307,6 +307,21 @@ enum Lyrics {
     Missing,
 }
 
+/// Where the self-update stands.
+#[derive(Clone, PartialEq)]
+enum UpdateState {
+    /// Not looked yet.
+    Idle,
+    Checking,
+    UpToDate,
+    Downloading(String),
+    /// Downloaded and checked; installed on the next start, or at once on request.
+    Ready(String),
+    /// There is a newer version, but this copy can't replace itself.
+    Available(String),
+    Failed(String),
+}
+
 enum Status {
     Syncing,
     Ready,
@@ -419,6 +434,7 @@ pub struct Shell {
     cover_epoch: u64,
     /// Volume to return to when unmuting.
     muted: Option<f32>,
+    update: UpdateState,
     /// Where the shown lyrics came from, and whether the other place may have some too.
     lyric_origin: Option<(sources::LyricsOrigin, bool)>,
     /// Which of the player page's volume and speed pills the pointer is over.
@@ -632,6 +648,7 @@ impl Shell {
             mode_epoch: 0,
             cover_epoch: 0,
             muted: None,
+            update: UpdateState::Idle,
             lyric_origin: None,
             open_pill: None,
             pill_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -718,7 +735,87 @@ impl Shell {
         })
         .detach();
 
+        if this.settings.auto_update {
+            this.check_for_update(cx);
+        }
         this
+    }
+
+    // ---- Updates -------------------------------------------------------
+
+    /// Look for a newer release; download it when this copy can install it.
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_)) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        let looking = cx.background_executor().spawn(async { crate::update::check() });
+        cx.spawn(async move |this, cx| {
+            let offer = match looking.await {
+                Ok(Some(offer)) => offer,
+                other => {
+                    let state = match other {
+                        Err(err) => {
+                            log::warn!("update check: {err:#}");
+                            UpdateState::Failed(format!("{err:#}"))
+                        }
+                        _ => UpdateState::UpToDate,
+                    };
+                    this.update(cx, |this, cx| {
+                        this.update = state;
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            let version = offer.version.clone();
+            let already = crate::update::staged().is_some_and(|(staged, _)| staged == version);
+            let installable = offer.installable();
+            let state = match (already && installable, installable) {
+                (true, _) => UpdateState::Ready(version.clone()),
+                (false, true) => UpdateState::Downloading(version.clone()),
+                (false, false) => UpdateState::Available(version.clone()),
+            };
+            let downloading = matches!(state, UpdateState::Downloading(_));
+            this.update(cx, |this, cx| {
+                this.update = state;
+                cx.notify();
+            })
+            .ok();
+            if !downloading {
+                return;
+            }
+            let fetched = cx.background_executor().spawn(async move { crate::update::download(&offer) }).await;
+            this.update(cx, |this, cx| {
+                this.update = match fetched {
+                    Ok(()) => UpdateState::Ready(version),
+                    Err(err) => {
+                        log::warn!("update download: {err:#}");
+                        UpdateState::Failed(format!("{err:#}"))
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Swap in the downloaded update and start it, leaving this copy.
+    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        // Whatever is playing is picked up again by the new copy.
+        self.queue_rev += 1;
+        self.save_session_if_changed(cx);
+        let result = crate::update::install_staged().and_then(|exe| match exe {
+            Some(exe) => crate::update::relaunch(&exe),
+            None => anyhow::bail!("the downloaded update is no longer there"),
+        });
+        if let Err(err) = result {
+            self.update = UpdateState::Failed(format!("{err:#}"));
+            cx.notify();
+        }
     }
 
     // ---- Sources -------------------------------------------------------
@@ -1307,7 +1404,7 @@ impl Shell {
                             if store == crate::secrets::Store::File {
                                 this.notice = Some(
                                     "No system keychain was available, so the sign-in token is kept in a \
-                                     private file in symphh's config folder."
+                                     private file in sympHH's config folder."
                                         .into(),
                                 );
                             }
@@ -2613,11 +2710,14 @@ impl Shell {
                 .w_full()
                 .items_center()
                 .child(
-                    div()
-                        .w(px(96.))
+                    h_flex()
+                        .w(px(240.))
+                        .gap_2()
+                        .items_center()
                         .font_family(DISPLAY_FONT)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("symphh"),
+                        .child(logo(px(26.), p))
+                        .child("sympHH"),
                 )
                 .child(
                     h_flex().flex_1().justify_center().child(
@@ -2636,7 +2736,27 @@ impl Shell {
                     ),
                 )
                 .child(
-                    h_flex().w(px(96.)).justify_end().pr_2().child(
+                    h_flex().w(px(240.)).justify_end().gap_2().pr_2().children(match &self.update {
+                        UpdateState::Ready(version) => Some(
+                            Button::new("restart-to-update")
+                                .primary()
+                                .small()
+                                .rounded(ButtonRounded::Size(px(16.)))
+                                .label("Restart to update")
+                                .tooltip(format!("sympHH {version} is downloaded"))
+                                .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx))),
+                        ),
+                        UpdateState::Available(version) => Some(
+                            Button::new("update-available")
+                                .outline()
+                                .small()
+                                .rounded(ButtonRounded::Size(px(16.)))
+                                .label(format!("Get {version}"))
+                                .tooltip("Opens the download page")
+                                .on_click(|_, _, cx| cx.open_url(crate::update::RELEASES_PAGE)),
+                        ),
+                        _ => None,
+                    }).child(
                         icon_button("settings", IconName::Settings, "Settings")
                             .selected(self.view == View::Settings)
                             .on_click(cx.listener(|this, _, window, cx| this.go(View::Settings, window, cx))),
@@ -3761,6 +3881,26 @@ impl Shell {
                     .flex_none()
                     .h(px(88.))
                     .on_mouse_move(cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
+                    .relative()
+                    // The symphh mark keeps the corner while the controls are
+                    // away, fading out as they come back.
+                    .children((self.settings.visual_logo && controls < 1.).then(|| {
+                        h_flex()
+                            .absolute()
+                            .inset_0()
+                            .px_8()
+                            .gap_3()
+                            .items_center()
+                            .opacity(1. - controls)
+                            .child(logo(px(36.), p))
+                            .child(
+                                div()
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.on_surface_variant)
+                                    .child("sympHH"),
+                            )
+                    }))
                     .children((controls > 0.).then(|| {
                 h_flex()
                     .flex_none()
@@ -3811,9 +3951,18 @@ impl Shell {
                     .child(
                         h_flex()
                             .w(px(320.))
-                            .gap_3()
+                            .gap_1()
                             .items_center()
                             .justify_end()
+                            .child(
+                                icon_button("visual-logo", Icon::empty().path("icons/symphh.svg"), "sympHH mark")
+                                    .selected(self.settings.visual_logo)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.visual_logo = !this.settings.visual_logo;
+                                        this.save_settings();
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 icon_button("visual-info", IconName::Info, "Track details")
                                     .selected(self.settings.visual_info)
@@ -4268,6 +4417,69 @@ impl Shell {
                             })),
                         p,
                     ))
+                    .child(setting_row(
+                        "Update automatically",
+                        "Looks for a newer release on GitHub when sympHH starts, downloads it, and \
+                         installs it the next time sympHH starts.",
+                        Switch::new("auto-update")
+                            .checked(self.settings.auto_update)
+                            .accessibility_label("Update automatically")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.settings.auto_update = *on;
+                                this.save_settings();
+                                if *on {
+                                    this.check_for_update(cx);
+                                }
+                                cx.notify();
+                            })),
+                        p,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_6()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().child(format!("sympHH {}", crate::update::CURRENT)))
+                                    .child(div().text_xs().text_color(p.on_surface_variant).child(match &self.update {
+                                        UpdateState::Idle => "Not checked for updates yet.".to_string(),
+                                        UpdateState::Checking => "Looking for a newer version…".to_string(),
+                                        UpdateState::UpToDate => "This is the newest version.".to_string(),
+                                        UpdateState::Downloading(v) => format!("Downloading {v}…"),
+                                        UpdateState::Ready(v) => {
+                                            format!("{v} is downloaded and will be installed when sympHH next starts.")
+                                        }
+                                        UpdateState::Available(v) => format!(
+                                            "{v} is available. This copy can't update itself; get it from the download page."
+                                        ),
+                                        UpdateState::Failed(why) => format!("Could not update: {why}"),
+                                    })),
+                            )
+                            .child(
+                                Button::new("check-updates")
+                                    .outline()
+                                    .rounded(ButtonRounded::Size(px(20.)))
+                                    .label(if matches!(self.update, UpdateState::Ready(_)) {
+                                        "Restart to update"
+                                    } else {
+                                        "Check now"
+                                    })
+                                    .disabled(matches!(
+                                        self.update,
+                                        UpdateState::Checking | UpdateState::Downloading(_)
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if matches!(this.update, UpdateState::Ready(_)) {
+                                            this.restart_to_update(cx);
+                                        } else {
+                                            this.check_for_update(cx);
+                                        }
+                                    })),
+                            ),
+                    )
                     .child(setting_row(
                     "Show albums as",
                     "Also switchable from the Albums page.",
@@ -5448,7 +5660,7 @@ impl Render for Shell {
                 .display(true)
                 .idle(true)
                 .reason("Showing the music visualiser")
-                .app_name("symphh")
+                .app_name("sympHH")
                 .app_reverse_domain("io.github.symphh-rs.symphh")
                 .create()
                 .inspect_err(|err| log::warn!("could not keep the screen awake: {err}"))
@@ -5844,6 +6056,14 @@ fn paint_visualizer(
         }
         Visualizer::AsciiBars | Visualizer::AsciiWave => {}
     }
+}
+
+/// The symphh mark: a pair of notes joined by a wave, on a rounded tile.
+/// Both take the theme's colours, so it follows the palette and the cover.
+fn logo(size: Pixels, p: Palette) -> Div {
+    div().flex().flex_none().items_center().justify_center().size(size).rounded(size * 0.28).bg(p.primary).child(
+        svg().path("icons/symphh.svg").size(size).text_color(p.surface),
+    )
 }
 
 /// The frame of the panel beside the player: a title and a detail line,

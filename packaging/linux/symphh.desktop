@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=sympHH
+GenericName=Music Player
+Comment=Play music from local folders, Navidrome/Subsonic and Jellyfin
+Exec=symphh
+Icon=symphh
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;audio;subsonic;navidrome;jellyfin;
+StartupWMClass=symphh

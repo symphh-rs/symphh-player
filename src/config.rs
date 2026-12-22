@@ -192,11 +192,15 @@ pub struct Settings {
     pub player_panel: PlayerPanel,
     /// Fetch lyrics and album covers online when a track's own source has none.
     pub auto_fetch: bool,
+    /// Look for a newer release when symphh starts, and download it.
+    pub auto_update: bool,
     pub visualizer: Visualizer,
     /// In the visualiser: show the track's name, file type and bitrate.
     pub visual_info: bool,
     /// Show the track's quality as separate pills instead of one line of type.
     pub visual_info_pills: bool,
+    /// In the visualiser: show the symphh mark in the corner while the controls are hidden.
+    pub visual_logo: bool,
     /// In the visualiser: show the line being sung, for timed lyrics.
     pub visual_lyrics: bool,
     /// In the visualiser: show the English translation under the lyric line.
@@ -224,9 +228,11 @@ impl Default for Settings {
             color_style: ColorStyle::Tonal,
             player_panel: PlayerPanel::Queue,
             auto_fetch: true,
+            auto_update: true,
             visualizer: Visualizer::Bars,
             visual_info: true,
             visual_info_pills: false,
+            visual_logo: true,
             visual_lyrics: true,
             visual_translation: false,
             lyrics_size: LyricsSize::Medium,

@@ -10,12 +10,26 @@ mod player;
 mod romanize;
 mod secrets;
 mod sources;
+mod update;
 mod visualizer;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 fn main() {
+    // An update downloaded last time is swapped in before anything opens.
+    update::clean_up();
+    if config::load_settings().auto_update {
+        match update::install_staged() {
+            Ok(Some(exe)) => {
+                if let Err(err) = update::relaunch(&exe) {
+                    eprintln!("symphh: {err:#}");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("symphh: could not install the downloaded update: {err:#}"),
+        }
+    }
     gpui_kit::application()
         .with_assets(assets::AppAssets)
         .run(|cx| {
@@ -39,7 +53,7 @@ fn main() {
                 window_min_size: Some(size(px(960.), px(600.))),
                 app_id: Some("symphh".into()),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("symphh".into()),
+                    title: Some("sympHH".into()),
                     ..TitleBar::title_bar_options()
                 }),
                 ..TitleBar::window_options()

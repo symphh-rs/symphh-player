@@ -139,7 +139,16 @@ fn read_reply(body: &str) -> Outcome {
     // The service HTML-escapes a few characters.
     let text = text.replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&").replace("&gt;", ">").replace("&lt;", "<");
     let text = text.trim().to_string();
-    if text.is_empty() { Outcome::Nothing } else { Outcome::Text(text) }
+    if text.is_empty() || is_service_message(&text) { Outcome::Nothing } else { Outcome::Text(text) }
+}
+
+/// Text the service sends in place of a translation, such as its complaint
+/// when a line is already in English. Never something to show as a lyric.
+fn is_service_message(text: &str) -> bool {
+    let text = text.to_uppercase();
+    ["PLEASE SELECT TWO DISTINCT LANGUAGES", "INVALID LANGUAGE PAIR", "INVALID SOURCE LANGUAGE", "QUERY LENGTH LIMIT"]
+        .iter()
+        .any(|message| text.contains(message))
 }
 
 fn cache_file(lines: &[String], from: &str) -> Result<PathBuf> {
@@ -151,7 +160,14 @@ fn cache_file(lines: &[String], from: &str) -> Result<PathBuf> {
 /// A complete translation from the cache, if these lyrics were done before.
 pub fn cached(lines: &[String], from: &str) -> Option<Translation> {
     let text = std::fs::read_to_string(cache_file(lines, from).ok()?).ok()?;
-    serde_json::from_str(&text).ok()
+    let mut done: Translation = serde_json::from_str(&text).ok()?;
+    // Translations saved before service messages were filtered may hold some.
+    for line in &mut done.lines {
+        if line.as_deref().is_some_and(is_service_message) {
+            *line = None;
+        }
+    }
+    Some(done)
 }
 
 /// Translate lyric lines to English. Blocking. Each distinct line is sent
@@ -283,5 +299,7 @@ mod tests {
         assert_eq!(read_reply(done), Outcome::OutOfQuota);
         assert_eq!(read_reply("<html>"), Outcome::Nothing);
         assert_eq!(read_reply(r#"{"responseData":{"translatedText":null}}"#), Outcome::Nothing);
+        let same = r#"{"responseData":{"translatedText":"PLEASE SELECT TWO DISTINCT LANGUAGES"},"responseStatus":"403"}"#;
+        assert_eq!(read_reply(same), Outcome::Nothing);
     }
 }

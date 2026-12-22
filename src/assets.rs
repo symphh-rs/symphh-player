@@ -35,6 +35,10 @@ pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        // The app's own mark, drawn in one colour so the theme can tint it.
+        if path == "icons/symphh.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/symphh.svg"))));
+        }
         if let Some(bytes) = MusicIcons.load(path)? {
             return Ok(Some(bytes));
         }
