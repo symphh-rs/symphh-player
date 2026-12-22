@@ -121,14 +121,35 @@ pub fn curve(levels: &[f32], detail: usize, closed: bool) -> Vec<f32> {
     out
 }
 
-/// The newest `points` samples' shape, for waveform styles: each -1.0..=1.0.
+/// The shape of the newest audio for waveform styles: `points` values, each
+/// -1.0..=1.0. Each value averages its slice of the window, which removes the
+/// hiss that makes a raw waveform look like noise, and the result is scaled
+/// up (at most 4x) so quiet passages are still visible.
 pub fn waveform(samples: &[f32], points: usize) -> Vec<f32> {
-    if samples.len() < points || points == 0 {
+    if samples.len() < WINDOW || points == 0 {
         return vec![0.; points];
     }
-    let recent = &samples[samples.len().saturating_sub(WINDOW.max(points))..];
-    let step = recent.len() / points;
-    (0..points).map(|i| recent[i * step].clamp(-1., 1.)).collect()
+    let recent = &samples[samples.len() - WINDOW..];
+    let mut out: Vec<f32> = (0..points)
+        .map(|i| {
+            let slice = &recent[i * WINDOW / points..((i + 1) * WINDOW / points).max(i * WINDOW / points + 1)];
+            slice.iter().sum::<f32>() / slice.len() as f32
+        })
+        .collect();
+    // Two light passes of neighbour blending round off the remaining jitter.
+    for _ in 0..2 {
+        let before = out.clone();
+        for i in 0..points {
+            let (left, right) = (before[i.saturating_sub(1)], before[(i + 1).min(points - 1)]);
+            out[i] = 0.25 * left + 0.5 * before[i] + 0.25 * right;
+        }
+    }
+    let peak = out.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if peak > 1e-4 {
+        let gain = (0.9 / peak).min(4.);
+        out.iter_mut().for_each(|v| *v = (*v * gain).clamp(-1., 1.));
+    }
+    out
 }
 
 /// Bars drawn with block characters, `rows` lines tall, top line first.
@@ -149,18 +170,34 @@ pub fn ascii_bars(levels: &[f32], rows: usize) -> Vec<String> {
         .collect()
 }
 
-/// A waveform drawn with plain characters, `rows` lines tall, top line first.
+/// A waveform drawn as a connected line of plain characters, `rows` lines
+/// tall, top line first: `-` where it runs level, `/` and `\` where it climbs
+/// or falls, and `|` filling any rows it jumps across.
 pub fn ascii_wave(wave: &[f32], rows: usize) -> Vec<String> {
-    (0..rows)
-        .map(|row| {
-            wave.iter()
-                .map(|&v| {
-                    let at = ((1. - (v * 0.5 + 0.5)) * (rows - 1) as f32).round() as usize;
-                    if at == row { '*' } else { ' ' }
-                })
-                .collect()
-        })
-        .collect()
+    if rows == 0 {
+        return Vec::new();
+    }
+    let row_of = |v: f32| ((1. - (v.clamp(-1., 1.) * 0.5 + 0.5)) * (rows - 1) as f32).round() as usize;
+    let mut grid = vec![vec![' '; wave.len()]; rows];
+    let mut previous: Option<usize> = None;
+    for (column, &value) in wave.iter().enumerate() {
+        let row = row_of(value);
+        match previous {
+            None => grid[row][column] = '-',
+            Some(before) if before == row => grid[row][column] = '-',
+            // Rows count downwards, so a smaller row is higher up.
+            Some(before) if row < before => {
+                grid[row][column] = '/';
+                (row + 1..before).for_each(|r| grid[r][column] = '|');
+            }
+            Some(before) => {
+                grid[row][column] = '\\';
+                (before + 1..row).for_each(|r| grid[r][column] = '|');
+            }
+        }
+        previous = Some(row);
+    }
+    grid.into_iter().map(|line| line.into_iter().collect()).collect()
 }
 
 #[cfg(test)]
@@ -186,6 +223,12 @@ mod tests {
         assert_eq!(spectrum(&vec![0.; WINDOW], 44_100, 8), vec![0.; 8]);
         assert_eq!(spectrum(&[0.5; 100], 44_100, 8), vec![0.; 8]);
         assert_eq!(waveform(&[0.5; 3], 8), vec![0.; 8]);
+        // A slow, quiet tone comes out as a clear swing, scaled up to be visible.
+        let quiet: Vec<f32> = tone(43., 44_100).iter().map(|v| v * 0.1).collect();
+        let shape = waveform(&quiet, 64);
+        assert_eq!(shape.len(), 64);
+        let (low, high) = shape.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
+        assert!(high > 0.3 && low < -0.3, "{low} {high}");
     }
 
     #[test]
@@ -216,6 +259,9 @@ mod tests {
     #[test]
     fn draws_ascii() {
         assert_eq!(ascii_bars(&[0., 0.5, 1.], 2), ["  █", " ██"]);
-        assert_eq!(ascii_wave(&[1., 0., -1.], 3), ["*  ", " * ", "  *"]);
+        assert_eq!(ascii_wave(&[1., 0., -1.], 3), ["-  ", " \\ ", "  \\"]);
+        // A jump across rows is joined up, so the line has no gaps.
+        assert_eq!(ascii_wave(&[1., -1., 1.], 4), ["- /", " ||", " ||", " \\ "]);
+        assert_eq!(ascii_wave(&[0., 0.], 3), ["  ", "--", "  "]);
     }
 }

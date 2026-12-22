@@ -121,6 +121,32 @@ fn to_hiragana(text: &str) -> String {
         .collect()
 }
 
+/// Split a word with kana between its kanji (詰め込, reading つめこ) so each
+/// kanji run gets only its own part of the reading: 詰(つ) め 込(こ).
+/// Falls back to one piece when the inner kana can't be found in the reading.
+fn split_at_inner_kana(core: &str, reading: &str) -> Vec<Ruby> {
+    let word: Vec<char> = core.chars().collect();
+    let said: Vec<char> = reading.chars().collect();
+    let whole = || vec![Ruby { text: core.to_string(), reading: Some(reading.to_string()) }];
+    // The first run of kana that has kanji before it.
+    let Some(start) = (1..word.len()).find(|&i| is_kana(word[i])) else { return whole() };
+    let end = (start..word.len()).find(|&i| !is_kana(word[i])).unwrap_or(word.len());
+    if end == word.len() {
+        return whole();
+    }
+    let inner: Vec<char> = to_hiragana(&word[start..end].iter().collect::<String>()).chars().collect();
+    // Each kanji before it is at least one kana long, and something must be left after it.
+    let found = (start..said.len().saturating_sub(inner.len())).find(|&at| said[at..at + inner.len()] == inner[..]);
+    let Some(at) = found else { return whole() };
+    let text = |chars: &[char]| chars.iter().collect::<String>();
+    let mut pieces = vec![
+        Ruby { text: text(&word[..start]), reading: Some(text(&said[..at])) },
+        Ruby { text: text(&word[start..end]), reading: None },
+    ];
+    pieces.extend(split_at_inner_kana(&text(&word[end..]), &text(&said[at + inner.len()..])));
+    pieces
+}
+
 /// A Japanese line split so each run of kanji carries its reading (furigana).
 /// Kana that the word already spells out (okurigana) are left outside the
 /// reading. `None` when the line has no kanji or the dictionary is unavailable.
@@ -168,7 +194,12 @@ pub fn furigana(line: &str) -> Option<Vec<Ruby>> {
         if over.is_empty() {
             plain(&mut out, &core);
         } else {
-            out.push(Ruby { text: core, reading: Some(over) });
+            for piece in split_at_inner_kana(&core, &over) {
+                match piece.reading {
+                    Some(_) => out.push(piece),
+                    None => plain(&mut out, &piece.text),
+                }
+            }
         }
         plain(&mut out, &word[word.len() - tail..].iter().collect::<String>());
     }
@@ -420,6 +451,9 @@ mod tests {
         // The kana ending of 行った is not repeated in the reading.
         assert_eq!(show("東京へ行った"), [r("東京", "とうきょう"), t("へ"), r("行", "い"), t("った")]);
         assert_eq!(show("好きです"), [r("好", "す"), t("きです")]);
+        // Kana between kanji splits the reading, so each kanji gets its own.
+        assert_eq!(show("詰め込んだ"), [r("詰", "つ"), t("め"), r("込", "こ"), t("んだ")]);
+        assert_eq!(show("綺麗なもの"), [r("綺麗", "きれい"), t("なもの")]);
         assert_eq!(furigana("ありがとう"), None);
         assert_eq!(furigana("hello"), None);
     }

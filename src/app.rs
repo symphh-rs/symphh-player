@@ -354,6 +354,8 @@ pub struct Shell {
     focus: FocusHandle,
     /// The visualiser is open, covering the whole window.
     visualizer_open: bool,
+    /// The visualiser's bottom controls stay visible until then.
+    visual_controls_until: std::time::Instant,
     /// Which Settings tab is showing.
     settings_tab: usize,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
@@ -519,6 +521,7 @@ impl Shell {
             scheme_cover: None,
             focus: cx.focus_handle(),
             visualizer_open: false,
+            visual_controls_until: std::time::Instant::now(),
             settings_tab: 0,
             levels: vec![0.; 48],
             wave: vec![0.; 48],
@@ -1531,10 +1534,31 @@ impl Shell {
             return;
         }
         self.visualizer_open = true;
+        self.show_visual_controls(cx);
         if !window.is_fullscreen() {
             window.toggle_fullscreen();
         }
         cx.notify();
+    }
+
+    /// How long the visualiser's controls stay up without the pointer on them.
+    const VISUAL_CONTROLS: Duration = Duration::from_secs(3);
+
+    /// Show the visualiser's bottom controls, and hide them again after a while.
+    fn show_visual_controls(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        // Already freshly shown: nothing to do (pointer moves arrive in bursts).
+        if self.visual_controls_until > now + Self::VISUAL_CONTROLS - Duration::from_millis(300) {
+            return;
+        }
+        self.visual_controls_until = now + Self::VISUAL_CONTROLS;
+        cx.notify();
+        // Redraw once the time is up, in case nothing else is animating.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Self::VISUAL_CONTROLS + Duration::from_millis(50)).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
     }
 
     /// Close the visualiser. Fullscreen is left as the user has it.
@@ -2323,26 +2347,34 @@ impl Shell {
                                         d.text_color(if sung { p.outline } else { p.on_surface_variant })
                                     })
                                     .child(match self.lyric_ruby.get(i).cloned().flatten().filter(|_| furigana) {
-                                        // Japanese with kanji: each kanji run carries its reading above it.
-                                        Some(pieces) => h_flex()
-                                            .flex_wrap()
-                                            .items_end()
-                                            .text_size(px(size))
-                                            .line_height(px(size * 1.4))
-                                            .children(pieces.into_iter().map(|piece| {
-                                                v_flex()
-                                                    .items_center()
-                                                    .children(piece.reading.map(|reading| {
-                                                        div()
-                                                            .text_size(px(size * 0.46))
-                                                            .line_height(px(size * 0.56))
-                                                            .font_weight(FontWeight::NORMAL)
-                                                            .whitespace_nowrap()
-                                                            .child(reading)
-                                                    }))
-                                                    .child(div().whitespace_nowrap().child(piece.text))
-                                            }))
-                                            .into_any_element(),
+                                        // Japanese with kanji: each kanji run carries its reading,
+                                        // half the text size, centred right above it.
+                                        Some(pieces) => {
+                                            let small = (size * 0.5).max(11.);
+                                            h_flex()
+                                                .flex_wrap()
+                                                .items_end()
+                                                .text_size(px(size))
+                                                .line_height(px(size * 1.2))
+                                                .children(pieces.into_iter().map(|piece| {
+                                                    v_flex()
+                                                        .flex_none()
+                                                        .child(match piece.reading {
+                                                            Some(reading) => div()
+                                                                .w_full()
+                                                                .text_center()
+                                                                .text_size(px(small))
+                                                                .line_height(px(small * 1.15))
+                                                                .font_weight(FontWeight::NORMAL)
+                                                                .whitespace_nowrap()
+                                                                .child(reading),
+                                                            // Keeps every piece the same height, so text shares one baseline.
+                                                            None => div().h(px(small * 1.15)),
+                                                        })
+                                                        .child(div().w_full().text_center().whitespace_nowrap().child(piece.text))
+                                                }))
+                                                .into_any_element()
+                                        }
                                         None => div()
                                             .text_size(px(size))
                                             .line_height(px(size * 1.4))
@@ -2520,18 +2552,26 @@ impl Shell {
         let moving = self.playing && !self.loading;
         let track = self.current();
         let fullscreen = window.is_fullscreen();
+        // 1.0 while the controls show, fading to 0 over their last 400 ms.
+        let left = self.visual_controls_until.saturating_duration_since(std::time::Instant::now());
+        let controls = (left.as_secs_f32() / 0.4).min(1.);
+        if controls > 0. && controls < 1. {
+            window.request_animation_frame();
+        }
 
         // The drawing gets the window minus its padding and the strip below it.
         let viewport = window.viewport_size();
         let (w, h) = ((f32::from(viewport.width) - 96.).max(120.), (f32::from(viewport.height) - 96. - 88.).max(120.));
         let drawing = match style {
             Visualizer::AsciiBars | Visualizer::AsciiWave => {
-                // Monospace cells: the largest size that fits 48 columns and 18 rows.
-                let size = (w / 48. / 0.6).min(h / 18.).clamp(8., 64.);
+                // Monospace cells sized to fit the grid: 48 x 18 for bars, and a
+                // finer 96 x 28 for the wave so its line reads as a curve.
+                let (columns, lines) = if style == Visualizer::AsciiBars { (48., 18) } else { (96., 28) };
+                let size = (w / columns / 0.6).min(h / lines as f32).clamp(6., 40.);
                 let rows = if style == Visualizer::AsciiBars {
-                    crate::visualizer::ascii_bars(&levels, 18)
+                    crate::visualizer::ascii_bars(&levels, lines)
                 } else {
-                    crate::visualizer::ascii_wave(&wave, 18)
+                    crate::visualizer::ascii_wave(&wave, lines)
                 };
                 v_flex()
                     .size_full()
@@ -2580,8 +2620,18 @@ impl Shell {
             .occlude()
             .bg(p.surface)
             .text_color(p.on_surface)
+            // A click anywhere brings the controls back.
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
             .child(div().flex_1().min_h_0().p_12().pb_4().child(drawing))
             .child(
+                // The strip's area always takes its space and listens for the
+                // pointer; the controls inside come and go.
+                div()
+                    .id("visual-controls")
+                    .flex_none()
+                    .h(px(88.))
+                    .on_mouse_move(cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
+                    .children((controls > 0.).then(|| {
                 h_flex()
                     .flex_none()
                     .h(px(88.))
@@ -2643,7 +2693,9 @@ impl Shell {
                                 icon_button("close-visualizer", IconName::Close, "Close visualiser")
                                     .on_click(cx.listener(|this, _, _, cx| this.close_visualizer(cx))),
                             ),
-                    ),
+                    )
+                        .opacity(controls)
+                    })),
             )
     }
 
@@ -4136,6 +4188,10 @@ impl Render for Shell {
             self.was_immersive = immersive;
             self.mode_epoch += 1;
         }
+        if self.visualizer_open && self.playing {
+            // The ASCII styles are plain text, so nothing else asks for the next frame.
+            window.request_animation_frame();
+        }
         if self.visualizer_open {
             // Fresh levels every frame; they fall away on their own when paused.
             let (samples, rate) = match (&self.player, self.playing) {
@@ -4144,7 +4200,12 @@ impl Render for Shell {
             };
             let target = crate::visualizer::spectrum(&samples, rate, 48);
             crate::visualizer::smooth(&mut self.levels, &target);
-            self.wave = crate::visualizer::waveform(&samples, 48);
+            // Blend with the last frame so the line moves instead of jumping.
+            let shape = crate::visualizer::waveform(&samples, 96);
+            self.wave.resize(96, 0.);
+            for (shown, new) in self.wave.iter_mut().zip(shape) {
+                *shown += (new - *shown) * 0.5;
+            }
             if !self.playing && self.levels.iter().any(|l| *l > 0.005) {
                 window.request_animation_frame();
             }
