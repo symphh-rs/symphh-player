@@ -301,47 +301,52 @@ pub fn ascii_wave(wave: &[f32], rows: usize) -> Vec<String> {
     grid.into_iter().map(|line| line.into_iter().collect()).collect()
 }
 
-/// The waveform an oscilloscope would show: `points` values in -1.0..=1.0
-/// from the newest audio. The stretch shown always starts where the sound
-/// crosses zero going up, so a steady note stands still instead of sliding.
+/// The waveform an oscilloscope would show, for tests: one steady layer.
 #[cfg(test)]
 pub fn scope(samples: &[f32], points: usize) -> Vec<f32> {
-    scope_layer(samples, points, 2048, 0, true)
+    scope_layer(samples, points, 2048, 0, 48, true)
 }
 
 /// One waveform for the Wave style: `span` samples ending `back` samples
-/// before the newest. With `lock` the stretch starts on an upward zero
-/// crossing and holds still; without it the wave runs free and jitters.
-pub fn scope_layer(samples: &[f32], points: usize, span: usize, back: usize, lock: bool) -> Vec<f32> {
-    if points == 0 || span == 0 || samples.len() < span * 2 + back {
+/// before the newest, as `points` values around zero.
+///
+/// Raw audio of a full band is a jagged scribble, so the sound is first
+/// averaged over `blur` samples: a long blur leaves the slow shape of the
+/// bass, a short one keeps more of the detail. With `lock` the stretch starts
+/// where that shape crosses zero going up, so a steady note stands still.
+pub fn scope_layer(samples: &[f32], points: usize, span: usize, back: usize, blur: usize, lock: bool) -> Vec<f32> {
+    let blur = blur.max(1);
+    let need = span * 2 + blur + back;
+    if points == 0 || span == 0 || samples.len() < need {
         return vec![0.; points];
     }
     let end = samples.len() - back;
-    let recent = &samples[end - span * 2..end];
-    // Look for the crossing in a smoothed copy, so hiss doesn't trigger it.
-    const BLUR: usize = 48;
+    let recent = &samples[end - (span * 2 + blur)..end];
+    // Running sums make every average a subtraction.
+    let mut sums = Vec::with_capacity(recent.len() + 1);
+    sums.push(0.);
+    for sample in recent {
+        sums.push(sums[sums.len() - 1] + *sample as f64);
+    }
+    let smooth = |i: usize| ((sums[i + blur] - sums[i]) / blur as f64) as f32;
     let mut start = if lock { 0 } else { span };
-    if lock && span > BLUR {
-        let blurred = |i: usize| recent[i..i + BLUR].iter().sum::<f32>();
-        let mut before = blurred(0);
-        for i in 1..span - BLUR {
-            let now = blurred(i);
+    if lock {
+        let mut before = smooth(0);
+        for i in 1..span {
+            let now = smooth(i);
             if before <= 0. && now > 0. {
-                start = i + BLUR / 2;
+                start = i;
                 break;
             }
             before = now;
         }
     }
-    let shown = &recent[start..start + span];
-    let bucket = span as f32 / points as f32;
+    let wave: Vec<f32> = (0..points).map(|i| smooth(start + i * span / points)).collect();
+    // A last light pass across neighbouring points takes off the fine ripple.
     (0..points)
         .map(|i| {
-            let from = ((i as f32 * bucket) as usize).min(span - 1);
-            let to = (((i + 1) as f32 * bucket) as usize).clamp(from + 1, span);
-            let mean = shown[from..to].iter().sum::<f32>() / (to - from) as f32;
-            // Lift quiet music, and round off the peaks instead of clipping them.
-            (mean * 2.2).tanh()
+            let (from, to) = (i.saturating_sub(2), (i + 3).min(points));
+            wave[from..to].iter().sum::<f32>() / (to - from) as f32
         })
         .collect()
 }
@@ -454,7 +459,7 @@ mod tests {
         let (a, b) = (scope(&tone(0), 128), scope(&tone(57), 128));
         assert_eq!(a.len(), 128);
         assert!(a.iter().all(|v| v.abs() <= 1.));
-        assert!(a.iter().any(|v| v.abs() > 0.5), "the wave should be clearly visible");
+        assert!(a.iter().any(|v| v.abs() > 0.2), "the wave should be clearly visible");
         let apart = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0., f32::max);
         assert!(apart < 0.08, "shapes differ by {apart}");
     }

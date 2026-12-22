@@ -377,6 +377,8 @@ pub struct Shell {
     levels: Vec<f32>,
     /// The Wave style's layers, one after another, eased from frame to frame.
     wave: Vec<f32>,
+    /// Each Wave layer's recent loudest point, which its height is scaled by.
+    wave_peaks: [f32; WAVE_LAYERS.len()],
     analyzer: crate::visualizer::Analyzer,
     /// When the visualiser last advanced, to know how much time a frame covers.
     visual_frame: std::time::Instant,
@@ -608,6 +610,7 @@ impl Shell {
             settings_tab: 0,
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
+            wave_peaks: [0.; WAVE_LAYERS.len()],
             analyzer: crate::visualizer::Analyzer::new(48),
             visual_frame: std::time::Instant::now(),
             visual_turn: 0.,
@@ -3649,7 +3652,18 @@ impl Shell {
         let style = self.settings.visualizer;
         let labels: Vec<&'static str> = STYLES.iter().map(|(_, label)| *label).collect();
         let picked = STYLES.iter().position(|(s, _)| *s == style).unwrap_or(0);
-        let levels = if style == Visualizer::Wave { self.wave.clone() } else { self.levels.clone() };
+        let levels = if style == Visualizer::Wave {
+            // Scale each layer to its height; near silence stays near flat
+            // instead of being blown up.
+            let mut wave = self.wave.clone();
+            for ((layer, shown), peak) in WAVE_LAYERS.iter().zip(wave.chunks_mut(WAVE_POINTS)).zip(self.wave_peaks) {
+                let scale = layer.height / peak.max(0.01);
+                shown.iter_mut().for_each(|value| *value *= scale);
+            }
+            wave
+        } else {
+            self.levels.clone()
+        };
         let moving = self.playing && !self.loading;
         let track = self.current();
         let fullscreen = window.is_fullscreen();
@@ -5462,14 +5476,23 @@ impl Render for Shell {
             self.levels = self.analyzer.levels().to_vec();
             if self.settings.visualizer == Visualizer::Wave {
                 // Each layer eases towards its newest waveform at its own pace,
-                // and all of them settle back to a flat line when paused.
-                for (layer, shown) in WAVE_LAYERS.iter().zip(self.wave.chunks_mut(WAVE_POINTS)) {
-                    let target =
-                        crate::visualizer::scope_layer(&samples, WAVE_POINTS, layer.span, layer.back, layer.lock);
+                // and all of them settle back to a flat line when paused. A
+                // layer is scaled by its own recent peak, so loud and quiet
+                // music fill the same height and nothing is ever clipped flat.
+                let fade = (-seconds.min(0.1) * 0.8).exp();
+                for ((layer, shown), peak) in
+                    WAVE_LAYERS.iter().zip(self.wave.chunks_mut(WAVE_POINTS)).zip(self.wave_peaks.iter_mut())
+                {
+                    let target = crate::visualizer::scope_layer(
+                        &samples, WAVE_POINTS, layer.span, layer.back, layer.blur, layer.lock,
+                    );
                     let pull = 1. - (-seconds.min(0.1) * layer.pull).exp();
                     for (shown, new) in shown.iter_mut().zip(target) {
-                        *shown += (new * layer.gain - *shown) * pull;
+                        *shown += (new - *shown) * pull;
                     }
+                    // Measured after easing, which itself flattens busy sound.
+                    let loudest = shown.iter().fold(0f32, |top, v| top.max(v.abs()));
+                    *peak = (*peak * fade).max(loudest);
                 }
             }
             // The ring turns while music plays: a full turn about every 50 seconds,
@@ -5478,7 +5501,7 @@ impl Render for Shell {
                 let energy = self.levels.iter().sum::<f32>() / self.levels.len().max(1) as f32;
                 self.visual_turn = (self.visual_turn + seconds.min(0.1) * (0.08 + 0.25 * energy)) % std::f32::consts::TAU;
             }
-            if !self.playing && self.levels.iter().chain(&self.wave).any(|l| l.abs() > 0.005) {
+            if !self.playing && self.levels.iter().chain(&self.wave).any(|l| l.abs() > 0.0005) {
                 window.request_animation_frame();
             }
         }
@@ -5673,23 +5696,25 @@ struct WaveLayer {
     /// How many samples it shows, and how far back from the newest they end.
     span: usize,
     back: usize,
-    /// Held still on a zero crossing, or left to run free.
+    /// How many samples are averaged together; more is smoother.
+    blur: usize,
+    /// Held still on a zero crossing, or left to drift.
     lock: bool,
-    /// Height against the main wave; negative draws it upside down.
-    gain: f32,
+    /// How much of the half-height its loudest point reaches; negative draws
+    /// it upside down.
+    height: f32,
     /// How quickly it follows the sound; higher is twitchier.
     pull: f32,
     stroke: f32,
     opacity: f32,
 }
 
-/// The main wave first, then looser ones behind it: a jittery close-up, an
-/// upside-down echo of a moment ago, and a tall, faint, fast one.
-const WAVE_LAYERS: [WaveLayer; 4] = [
-    WaveLayer { span: 2048, back: 0, lock: true, gain: 0.8, pull: 28., stroke: 3., opacity: 1. },
-    WaveLayer { span: 1024, back: 0, lock: false, gain: 1., pull: 70., stroke: 2., opacity: 0.7 },
-    WaveLayer { span: 2048, back: 2048, lock: true, gain: -0.9, pull: 18., stroke: 2., opacity: 0.5 },
-    WaveLayer { span: 512, back: 700, lock: false, gain: 1.3, pull: 90., stroke: 1.5, opacity: 0.35 },
+/// The main wave first, then two quieter ones behind it: a looser one with
+/// more detail, and an upside-down echo of a moment ago.
+const WAVE_LAYERS: [WaveLayer; 3] = [
+    WaveLayer { span: 2048, back: 0, blur: 96, lock: true, height: 0.7, pull: 16., stroke: 3., opacity: 1. },
+    WaveLayer { span: 1536, back: 0, blur: 56, lock: false, height: 0.5, pull: 22., stroke: 2., opacity: 0.5 },
+    WaveLayer { span: 2048, back: 2048, blur: 128, lock: true, height: -0.4, pull: 10., stroke: 2., opacity: 0.35 },
 ];
 
 /// Draw one of the drawn (non-ASCII) visualiser styles into `bounds`.
@@ -5751,7 +5776,7 @@ fn paint_visualizer(
             let mid = top + height / 2.;
             let rest = Bounds::new(at(left, mid - 0.5), size(px(width), px(1.)));
             window.paint_quad(fill(rest, p.outline_variant));
-            let colours = [p.primary, p.on_secondary_container, p.on_surface_variant, p.primary];
+            let colours = [p.primary, p.on_surface_variant, p.primary];
             for (n, (layer, wave)) in WAVE_LAYERS.iter().zip(levels.chunks(WAVE_POINTS)).enumerate().rev() {
                 let mut line = PathBuilder::stroke(px(layer.stroke));
                 for (i, value) in wave.iter().enumerate() {
