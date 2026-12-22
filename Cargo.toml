@@ -29,6 +29,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+unicode-normalization = "0.1"
 ureq = "3.6.0"
 
 # When we need our own GPUI changes: fork github.com/zed-industries/gpui, put our

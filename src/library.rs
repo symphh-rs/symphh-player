@@ -125,6 +125,84 @@ pub struct Library {
     pub recent_tracks: Vec<usize>,
     /// Album indices, newest first.
     pub recent_albums: Vec<usize>,
+    /// What search looks through for each track; worked out on the first search.
+    search_text: std::sync::OnceLock<Vec<SearchText>>,
+}
+
+/// A track's words as search sees them: folded (see `fold`), with a reading
+/// in Latin letters added for Chinese, Japanese and Korean.
+struct SearchText {
+    title: String,
+    artist: String,
+    album: String,
+}
+
+/// Text as search compares it: lower case, accents removed (so "jaa" finds
+/// "Jää"), and punctuation turned into spaces (so "dont stop" finds "Don't Stop").
+fn fold(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let mut out = String::with_capacity(text.len());
+    for c in text.nfkd() {
+        if unicode_normalization::char::is_combining_mark(c) || c == '\'' || c == '\u{2019}' {
+            continue;
+        }
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.trim().to_string()
+}
+
+/// How many single-letter slips separate two words, if no more than `most`.
+fn slips(a: &str, b: &str, most: usize) -> Option<usize> {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.len().abs_diff(b.len()) > most {
+        return None;
+    }
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut diagonal = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let above = row[j];
+            row[j] = (diagonal + (a[i - 1] != b[j - 1]) as usize).min(above + 1).min(row[j - 1] + 1);
+            diagonal = above;
+        }
+    }
+    (row[b.len()] <= most).then_some(row[b.len()])
+}
+
+/// How well one typed word matches a field, higher being better; `None` when
+/// it doesn't. Exact words beat the start of a word, which beats the middle
+/// of one, which beats a near miss (a typo or two in a longer word).
+fn word_score(word: &str, field: &str) -> Option<u32> {
+    let mut best = None;
+    for candidate in field.split(' ') {
+        let score = if candidate == word {
+            Some(4)
+        } else if candidate.starts_with(word) {
+            Some(3)
+        } else if candidate.contains(word) {
+            Some(2)
+        } else {
+            // One slip in a word of five letters or more, two from nine.
+            // Shorter words have to be right: too many others are one letter away.
+            let allowed = match word.chars().count() {
+                0..=4 => 0,
+                5..=8 => 1,
+                _ => 2,
+            };
+            (allowed > 0 && slips(word, candidate, allowed).is_some()).then_some(1)
+        };
+        best = best.max(score);
+    }
+    // Words run together ("daftpunk") or split differently still count.
+    if best.is_none() && field.replace(' ', "").contains(word) {
+        best = Some(2);
+    }
+    best
 }
 
 impl Library {
@@ -190,7 +268,16 @@ impl Library {
             }
         }
         let by_key = tracks.iter().enumerate().map(|(i, t)| (t.key(), i)).collect();
-        let mut library = Self { by_key, tracks, albums, artists, album_of, recent_tracks, recent_albums };
+        let mut library = Self {
+            by_key,
+            tracks,
+            albums,
+            artists,
+            album_of,
+            recent_tracks,
+            recent_albums,
+            search_text: Default::default(),
+        };
         library.refresh_covers();
         library
     }
@@ -211,20 +298,63 @@ impl Library {
         self.albums[self.album_of[track]].cover.as_ref()
     }
 
-    /// Track indices whose title, artist or album contains `query` (case-insensitive).
+    fn search_text(&self) -> &[SearchText] {
+        self.search_text.get_or_init(|| {
+            self.tracks
+                .iter()
+                .map(|t| {
+                    // Kana anywhere on the track means its kanji are Japanese, not Chinese.
+                    let japanese = crate::romanize::looks_japanese([t.title.as_str(), t.artist.as_str(), t.album.as_str()]);
+                    let with_reading = |text: &str| match crate::romanize::romanize(text, japanese) {
+                        Some(reading) => format!("{} {}", fold(text), fold(&reading)),
+                        None => fold(text),
+                    };
+                    SearchText {
+                        title: with_reading(&t.title),
+                        artist: format!("{} {}", with_reading(&t.artist), with_reading(&t.album_artist)),
+                        album: with_reading(&t.album),
+                    }
+                })
+                .collect()
+        })
+    }
+
+    /// Tracks matching `query`, best first.
+    ///
+    /// Every word typed has to be found somewhere in the track's title,
+    /// artist or album, in any order, so "artist title" works. Case, accents
+    /// and punctuation don't matter, a typo in a longer word is forgiven, and
+    /// Chinese, Japanese and Korean names can be typed in Latin letters.
     pub fn search(&self, query: &str) -> Vec<usize> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+        let query = fold(query);
+        let words: Vec<&str> = query.split(' ').filter(|w| !w.is_empty()).collect();
+        if words.is_empty() {
             return Vec::new();
         }
-        (0..self.tracks.len())
-            .filter(|&i| {
-                let t = &self.tracks[i];
-                t.title.to_lowercase().contains(&q)
-                    || t.artist.to_lowercase().contains(&q)
-                    || t.album.to_lowercase().contains(&q)
+        let mut found: Vec<(u32, usize)> = self
+            .search_text()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, text)| {
+                let mut total = 0;
+                for word in &words {
+                    // A match in the title counts most, then the artist, then the album.
+                    let score = [(&text.title, 3), (&text.artist, 2), (&text.album, 1)]
+                        .into_iter()
+                        .filter_map(|(field, weight)| Some(word_score(word, field)? * 10 + weight))
+                        .max()?;
+                    total += score;
+                }
+                // The whole query appearing as typed is the strongest sign.
+                if text.title.contains(&query) {
+                    total += 20;
+                }
+                Some((total, index))
             })
-            .collect()
+            .collect();
+        // Best first; equal scores keep the library's own order.
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        found.into_iter().map(|(_, index)| index).collect()
     }
 }
 
@@ -415,6 +545,53 @@ mod tests {
         assert_eq!(lib.search("OAK").len(), 1);
         assert_eq!(lib.search("north").len(), 1);
         assert_eq!(lib.search("zzz").len(), 0);
+    }
+
+    #[test]
+    fn search_is_forgiving() {
+        let lib = Library::build(vec![
+            track("CONTROL Resonant", "Zoe's Mixtape", 1, "Manalan Mailla", 0),
+            track("Vilma Jää", "Kosto", 1, "Don't Stop", 0),
+            track("Daft Punk", "Discovery", 1, "Harder, Better, Faster, Stronger", 0),
+            track("MOB CHOIR", "99", 1, "99.9", 0),
+        ]);
+        let titles = |query: &str| -> Vec<&str> {
+            lib.search(query).into_iter().map(|i| lib.tracks[i].title.as_str()).collect()
+        };
+        // Words from different fields, in any order.
+        assert_eq!(titles("resonant manalan"), ["Manalan Mailla"]);
+        assert_eq!(titles("mailla control"), ["Manalan Mailla"]);
+        // Accents and punctuation don't have to be typed.
+        assert_eq!(titles("jaa"), ["Don't Stop"]);
+        assert_eq!(titles("dont stop"), ["Don't Stop"]);
+        assert_eq!(titles("zoes mixtape"), ["Manalan Mailla"]);
+        assert_eq!(titles("harder better faster"), ["Harder, Better, Faster, Stronger"]);
+        // A typo in a longer word is forgiven; short words must be right.
+        assert_eq!(titles("manalan maila"), ["Manalan Mailla"]);
+        assert_eq!(titles("discovry"), ["Harder, Better, Faster, Stronger"]);
+        assert_eq!(titles("daftpunk"), ["Harder, Better, Faster, Stronger"]);
+        assert!(titles("dafx").is_empty());
+        assert!(titles("resonant kosto").is_empty(), "every word has to match the same track");
+        assert_eq!(titles("99 9"), ["99.9"]);
+    }
+
+    #[test]
+    fn search_ranks_titles_first_and_reads_other_scripts() {
+        let lib = Library::build(vec![
+            track("Stop", "Halt", 1, "Go", 0),
+            track("Mira", "Tide", 1, "Stop", 0),
+            track("Mira", "Tide", 2, "Unstoppable", 0),
+            track("女王蜂", "十", 1, "火炎", 0),
+            track("アイナ", "夜", 1, "きえないで", 0),
+        ]);
+        let titles = |query: &str| -> Vec<&str> {
+            lib.search(query).into_iter().map(|i| lib.tracks[i].title.as_str()).collect()
+        };
+        // The exact title first, then a title that contains it, then the artist of that name.
+        assert_eq!(titles("stop"), ["Stop", "Unstoppable", "Go"]);
+        // Typed in Latin letters.
+        assert_eq!(titles("kienaide"), ["きえないで"]);
+        assert_eq!(titles("火炎"), ["火炎"]);
     }
 
     #[test]
