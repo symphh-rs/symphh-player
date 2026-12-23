@@ -6255,13 +6255,14 @@ impl Shell {
             self.page(p, cx)
         };
         let rail = self.rail_pane.clone().cached(StyleRefinement::default().w(RAIL).h_full().flex_none());
-        h_flex().flex_1().min_h_0().child(rail).child(
+        // The gap below belongs to the row: as a margin of the page it would
+        // add to its full height, and centring would then push the page up.
+        h_flex().flex_1().min_h_0().when(immersive, |d| d.pb_3()).child(rail).child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .mr_3()
-                .when(immersive, |d| d.mb_3())
                 .rounded(px(24.))
                 .bg(p.surface)
                 .overflow_hidden()
