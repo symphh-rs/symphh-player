@@ -159,7 +159,10 @@ fn online_lyrics(track: &Track, look_up: impl Fn() -> Result<Option<String>>) ->
     // Marks an answer from a lookup that prefers the original script, the
     // version with the same guests, and timed lyrics under the song's original
     // title. One saved before it did may be worse, so that is asked again.
-    let marker = cache.as_ref().map(|path| path.with_extension("checked3"));
+    // For slowed and sped-up songs it also tells the normal version's times.
+    let changed_speed = [&track.title, &track.album].into_iter().any(|name| lrclib::changed_speed(name));
+    let mark = if changed_speed { "checked4" } else { "checked3" };
+    let marker = cache.as_ref().map(|path| path.with_extension(mark));
     let ask = || {
         let found = look_up()?;
         if let Some(marker) = &marker {
@@ -170,7 +173,10 @@ fn online_lyrics(track: &Track, look_up: impl Fn() -> Result<Option<String>>) ->
     let found = remembered(track, "online", ask)?;
     let checked = marker.as_ref().is_none_or(|marker| marker.exists());
     let doubtful = |text: &str| {
-        !is_timed(text) || lrclib::may_be_romanised(text) || lrclib::names_guests(&track.title, &track.artist)
+        changed_speed
+            || !is_timed(text)
+            || lrclib::may_be_romanised(text)
+            || lrclib::names_guests(&track.title, &track.artist)
     };
     // Saved before line times were compared with the song's length.
     let mistimed = found.as_deref().is_some_and(|text| crate::library::runs_past(text, track.secs));
@@ -622,6 +628,27 @@ mod tests {
         for file in [path.with_extension("checked3"), path] {
             std::fs::remove_file(file).unwrap();
         }
+    }
+
+    #[test]
+    fn saved_lyrics_of_a_slowed_song_are_checked_once() {
+        let mut track = short_track("lyrics-slowed-test", serde_json::json!({"Subsonic": "1"}));
+        track.title = "Song (Slowed)".into();
+        let path = lyrics_cache(&track, "online").unwrap();
+        let saved = "[00:05.00]I walk alone\n[00:40.00]and you are in my mind";
+        std::fs::write(&path, saved).unwrap();
+        std::fs::write(path.with_extension("checked3"), b"").unwrap();
+        let ask = |reply: &str| online_lyrics(&track, || Ok(Some(reply.to_string()))).unwrap();
+        let first = ask("better");
+        let second = ask("something else");
+        for entry in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            if entry.file_name().to_string_lossy().starts_with(&stem) {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        assert_eq!(first.as_deref(), Some("better"));
+        assert_eq!(second.as_deref(), Some("better"));
     }
 
     #[test]

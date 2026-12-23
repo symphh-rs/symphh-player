@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 use serde::Deserialize;
 
 use super::subsonic::encode;
-use crate::library::{fold, runs_past, words};
+use crate::library::{fold, parse_lyrics, runs_past, words};
 
 const BASE: &str = "https://lrclib.net/api";
 
@@ -29,21 +29,6 @@ impl Entry {
         self.track_name.as_deref().unwrap_or_default()
     }
 
-    /// Whether the line times are those of a longer version than a song of
-    /// this length. People file one version's lyrics under another, and the
-    /// entry's own length does not show it.
-    fn mistimed(&self, secs: u32) -> bool {
-        self.synced_lyrics.as_deref().is_some_and(|text| runs_past(text, secs))
-    }
-
-    /// The entry with only its words left when its line times are wrong.
-    fn for_length(mut self, secs: u32) -> Self {
-        if self.mistimed(secs) {
-            self.plain_lyrics = self.synced_lyrics.take().map(|text| words(&text));
-        }
-        self
-    }
-
     /// Timed lyrics when there are any, else plain ones.
     fn text(self) -> Option<String> {
         if self.instrumental {
@@ -51,6 +36,91 @@ impl Entry {
         }
         [self.synced_lyrics, self.plain_lyrics].into_iter().flatten().find(|t| !t.trim().is_empty())
     }
+}
+
+/// What a title or album says when the song has been slowed down or sped up.
+const CHANGED_SPEED: [&str; 6] = ["slowed", "sped up", "spedup", "speed up", "nightcore", "daycore"];
+
+/// Whether a title or an album's name says that the speed was changed.
+pub fn changed_speed(name: &str) -> bool {
+    let name = format!(" {} ", fold(name));
+    CHANGED_SPEED.iter().any(|mark| name.contains(&format!(" {mark} ")))
+}
+
+/// Tells a recording's own line times from another version's. People file one
+/// version's lyrics under another, and an entry's length does not show it.
+struct Recording {
+    secs: u32,
+    /// Whether its title says that the speed was changed.
+    changed: bool,
+    /// Every version LRCLIB has under the plain title. Only looked up when
+    /// the title or album says that the speed was changed.
+    versions: Vec<Entry>,
+}
+
+impl Recording {
+    fn new(
+        title: &str,
+        artist: &str,
+        album: &str,
+        secs: u32,
+        fetch: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<Self> {
+        let changed = changed_speed(title);
+        let mut versions = Vec::new();
+        // The shortest name finds the most.
+        if secs > 0
+            && (changed || changed_speed(album))
+            && let Some(artist) = main_artists(artist).last()
+            && let Some(body) = fetch(&search_url(bare(title), artist))?
+        {
+            versions = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
+        }
+        Ok(Self { secs, changed, versions })
+    }
+
+    /// Whether an entry's line times belong to another version.
+    fn mistimed(&self, entry: &Entry) -> bool {
+        let Some(text) = entry.synced_lyrics.as_deref() else { return false };
+        runs_past(text, self.secs) || self.at_normal_speed(text)
+    }
+
+    /// Whether these are the times of the song at its normal speed: those are
+    /// filed under its plain title at other lengths, and at least as often as
+    /// under this title at this length.
+    fn at_normal_speed(&self, text: &str) -> bool {
+        let (mut here, mut elsewhere) = (0, 0);
+        for entry in &self.versions {
+            let (Some(times), Some(length)) = (entry.synced_lyrics.as_deref(), entry.duration) else { continue };
+            if !same_times(times, text) {
+                continue;
+            }
+            // Closer than any change of speed worth making.
+            let near = (length - self.secs as f32).abs() <= self.secs as f32 * 0.04;
+            let changed = changed_speed(entry.title());
+            here += u32::from(near && changed == self.changed);
+            elsewhere += u32::from(!near && !changed);
+        }
+        elsewhere > 0 && elsewhere >= here
+    }
+
+    /// The entry with only its words left when its line times are wrong.
+    fn check(&self, mut entry: Entry) -> Entry {
+        if self.mistimed(&entry) {
+            entry.plain_lyrics = entry.synced_lyrics.take().map(|text| words(&text));
+        }
+        entry
+    }
+}
+
+/// Whether two timed lyrics have their lines at the same times. Copies are
+/// often shifted by a fraction of a second.
+fn same_times(a: &str, b: &str) -> bool {
+    let times = |text: &str| -> Vec<f32> {
+        parse_lyrics(text).into_iter().filter(|line| !line.text.is_empty()).filter_map(|line| line.at).collect()
+    };
+    let (a, b) = (times(a), times(b));
+    a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 0.5)
 }
 
 /// The reply to a request, or `None` when the database has no such song.
@@ -207,8 +277,9 @@ fn is_english(text: &str) -> bool {
 /// The best match among versions of one song, in its original script when
 /// the first choice may be a romanised copy. At least half the versions have
 /// to be in that script: one alone among many is somebody's translation.
-fn best(entries: Vec<Entry>, secs: u32) -> Option<String> {
-    let fitting: Vec<Entry> = entries.into_iter().filter(|e| fits(e, secs)).map(|e| e.for_length(secs)).collect();
+fn best(entries: Vec<Entry>, recording: &Recording) -> Option<String> {
+    let secs = recording.secs;
+    let fitting: Vec<Entry> = entries.into_iter().filter(|e| fits(e, secs)).map(|e| recording.check(e)).collect();
     let first = pick(fitting.clone(), secs)?;
     if !may_be_romanised(&first) {
         return Some(first);
@@ -296,13 +367,14 @@ fn look_up(
     if title.trim().is_empty() {
         return Ok(None);
     }
+    let recording = Recording::new(title, artist, album, secs, &fetch)?;
     // The same song often exists without the guests, just as long but with
     // other words, so a version crediting everyone comes first.
-    let everyone = with_everyone(title, artist, secs, &fetch)?;
+    let everyone = with_everyone(title, artist, &recording, &fetch)?;
     if everyone.as_deref().is_some_and(|text| !may_be_romanised(text)) {
         return Ok(everyone);
     }
-    let by_lead = by_lead_artist(title, artist, album, secs, &fetch);
+    let by_lead = by_lead_artist(title, artist, album, &recording, &fetch);
     let Some(mine) = everyone else { return by_lead };
     // Only the same song in its original script is better.
     let original = by_lead.ok().flatten().filter(|t| in_original_script(t) && keeps_timing(&mine, t));
@@ -313,7 +385,7 @@ fn look_up(
 fn with_everyone(
     title: &str,
     artist: &str,
-    secs: u32,
+    recording: &Recording,
     fetch: impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<Option<String>> {
     let names = with_guests(title, artist);
@@ -331,7 +403,7 @@ fn with_everyone(
             names.iter().all(|name| credits(credit, name))
         })
         .collect();
-    Ok(best(entries, secs))
+    Ok(best(entries, recording))
 }
 
 /// Lyrics of a version by the track's lead artist, whoever else is on it.
@@ -339,9 +411,10 @@ fn by_lead_artist(
     title: &str,
     artist: &str,
     album: &str,
-    secs: u32,
+    recording: &Recording,
     fetch: impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<Option<String>> {
+    let secs = recording.secs;
     let short_title = without_guest(title);
     for artist in main_artists(artist) {
         let any_album = format!(
@@ -359,8 +432,8 @@ fn by_lead_artist(
         let mut mistimed = false;
         if let Some(body) = reply {
             let entry: Entry = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
-            mistimed = entry.mistimed(secs);
-            match entry.for_length(secs).text() {
+            mistimed = recording.mistimed(&entry);
+            match recording.check(entry).text() {
                 Some(text) if mistimed || may_be_romanised(&text) => doubtful = Some(text),
                 Some(text) => return Ok(Some(text)),
                 None => {}
@@ -384,7 +457,7 @@ fn by_lead_artist(
             .filter(|e| credits(e.artist_name.as_deref().unwrap_or_default(), &artist))
             .partition(|e| same(&without_guest(e.title()), &short_title));
         let others = others.into_iter().filter(|e| same(bare(e.title()), &short_title)).collect();
-        let found = best(exact, secs).or_else(|| best(others, secs));
+        let found = best(exact, recording).or_else(|| best(others, recording));
         let better = |mine: &str, text: &str| {
             let original = in_original_script(text);
             (original && keeps_timing(mine, text))
@@ -400,7 +473,7 @@ fn by_lead_artist(
         // It may be filed under another album, and too new for the search.
         if missed && let Some(body) = fetch(&any_album)? {
             let entry: Entry = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
-            if let Some(text) = entry.for_length(secs).text() {
+            if let Some(text) = recording.check(entry).text() {
                 return Ok(Some(text));
             }
         }
@@ -512,7 +585,8 @@ mod tests {
         let (title, artist) = (fold(&param("track_name")), fold(&param("artist_name")));
         let has = |name: &str, wanted: &str| wanted.split(' ').all(|w| fold(name).split(' ').any(|n| n == w));
         let json = |(t, a, secs, text): &(&str, &str, u32, &str)| {
-            serde_json::json!({"trackName": t, "artistName": a, "duration": secs, "plainLyrics": text})
+            let kind = if crate::sources::is_timed(text) { "syncedLyrics" } else { "plainLyrics" };
+            serde_json::json!({"trackName": t, "artistName": a, "duration": secs, kind: text})
         };
         if url.contains("/get?") {
             let secs: u32 = param("duration").parse().unwrap();
@@ -770,5 +844,46 @@ mod tests {
         assert_eq!(find(Some(copied), &[copied, right]).as_deref(), Some(right));
         assert_eq!(find(None, &[copied, right]).as_deref(), Some(right));
         assert_eq!(find(Some(right), &[copied]).as_deref(), Some(right));
+    }
+
+    /// The same words timed to a song of 100 seconds and to it slowed to 120.
+    const NORMAL: &str = "[00:10.00]I walk alone in the night\n[01:20.00]and you are in my mind";
+    const SLOWED: &str = "[00:12.00]I walk alone in the night\n[01:36.00]and you are in my mind";
+    const WORDS: &str = "I walk alone in the night\nand you are in my mind";
+
+    #[test]
+    fn a_slowed_song_does_not_get_the_normal_versions_times() {
+        let find = |rows: &[(&str, &str, u32, &str)]| found(rows, "Song (Slowed)", "First", 120);
+        let normal = ("Song", "First", 100, NORMAL);
+        let copied = ("Song (Slowed)", "First", 120, NORMAL);
+        assert_eq!(find(&[normal, copied]).as_deref(), Some(WORDS));
+        // Copies are often off by a little.
+        let shifted = "[00:09.90]I walk alone in the night\n[01:20.30]and you are in my mind";
+        assert_eq!(find(&[normal, ("Song (Slowed)", "First", 120, shifted)]).as_deref(), Some(WORDS));
+        // Its own times are better, wherever they turn up.
+        let own = ("Song (Slowed)", "First", 121, SLOWED);
+        assert_eq!(find(&[normal, copied, own]).as_deref(), Some(SLOWED));
+        // They stay its own when somebody files them under another length.
+        let elsewhere = ("Song (Slowed)", "First", 90, SLOWED);
+        assert_eq!(find(&[normal, own, elsewhere]).as_deref(), Some(SLOWED));
+        // Nothing to compare with.
+        assert_eq!(find(&[copied]).as_deref(), Some(NORMAL));
+    }
+
+    #[test]
+    fn an_album_can_say_that_a_song_is_slowed() {
+        let rows = [
+            ("Song", "First", 100, NORMAL),
+            ("Song", "First", 101, NORMAL),
+            ("Song", "First", 120, NORMAL),
+        ];
+        let find = |album: &str, secs: u32| {
+            look_up("Song", "First • Second", album, secs, |url| database(&rows, url)).unwrap()
+        };
+        assert_eq!(find("Song (Sped up + Slowed)", 120).as_deref(), Some(WORDS));
+        // The normal version is on such albums too.
+        assert_eq!(find("Song (Sped up + Slowed)", 100).as_deref(), Some(NORMAL));
+        // Elsewhere, a longer version may just end later.
+        assert_eq!(find("Album", 120).as_deref(), Some(NORMAL));
     }
 }
