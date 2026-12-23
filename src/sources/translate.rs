@@ -64,6 +64,14 @@ pub fn is_real_english(original: &[String], candidate: &[Option<String>]) -> boo
     checked == 0 || english * 2 >= checked
 }
 
+/// Whether lyrics are plainly in English, going by words that romanised
+/// Japanese, Korean or Chinese does not have.
+pub fn is_clearly_english(lines: &[String]) -> bool {
+    let text = lines.join(" ").to_lowercase().replace('\u{2019}', "'");
+    let words = || text.split(|c: char| !(c.is_alphabetic() || c == '\'')).filter(|w| !w.is_empty());
+    words().filter(|w| CLEARLY_ENGLISH.contains(w)).count() * 100 >= words().count() * 12
+}
+
 /// The source language to translate from, or `None` when the lyrics are
 /// already English (or empty). `japanese` is from `romanize::looks_japanese`.
 pub fn source_language(lines: &[String], japanese: bool) -> Option<&'static str> {

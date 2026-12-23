@@ -338,6 +338,41 @@ enum TranslationState {
     Failed,
 }
 
+/// Text size of the sung line under the visualiser.
+const VISUAL_LYRIC_SIZE: f32 = 30.;
+
+/// Text size of the furigana over text of `size`.
+fn ruby_size(size: f32) -> f32 {
+    (size * 0.5).max(11.)
+}
+
+/// Height of the row of furigana over text of `size`.
+fn ruby_height(size: f32) -> f32 {
+    ruby_size(size) * 1.15
+}
+
+/// A line of Japanese with kanji: each kanji run carries its reading, half
+/// the text size, centred right above it.
+fn ruby_line(pieces: Vec<crate::romanize::Ruby>, size: f32) -> Div {
+    h_flex().items_end().text_size(px(size)).line_height(px(size * 1.2)).children(pieces.into_iter().map(|piece| {
+        v_flex()
+            .flex_none()
+            .child(match piece.reading {
+                Some(reading) => div()
+                    .w_full()
+                    .text_center()
+                    .text_size(px(ruby_size(size)))
+                    .line_height(px(ruby_height(size)))
+                    .font_weight(FontWeight::NORMAL)
+                    .whitespace_nowrap()
+                    .child(reading),
+                // Keeps every piece the same height, so text shares one baseline.
+                None => div().h(px(ruby_height(size))),
+            })
+            .child(div().w_full().text_center().whitespace_nowrap().child(piece.text))
+    }))
+}
+
 /// Lyrics of the playing track.
 enum Lyrics {
     /// Not asked for yet (the Lyrics panel has not been shown for this track).
@@ -345,6 +380,8 @@ enum Lyrics {
     Loading,
     Ready(Vec<LyricLine>),
     Missing,
+    /// They could not be asked for, so whether there are any is not known.
+    Failed,
 }
 
 /// Where the self-update stands.
@@ -1326,6 +1363,7 @@ impl Shell {
                 if this.generation != generation {
                     return;
                 }
+                let failed = result.is_err();
                 let (lines, readings, ruby, language, origin) = result.unwrap_or_else(|err| {
                     log::warn!("lyrics: {err:#}");
                     (Vec::new(), Vec::new(), Vec::new(), None, None)
@@ -1334,7 +1372,11 @@ impl Shell {
                 this.lyric_readings = readings;
                 this.lyric_ruby = ruby;
                 this.lyric_language = language;
-                this.lyrics = if lines.is_empty() { Lyrics::Missing } else { Lyrics::Ready(lines) };
+                this.lyrics = match lines.is_empty() {
+                    _ if failed => Lyrics::Failed,
+                    true => Lyrics::Missing,
+                    false => Lyrics::Ready(lines),
+                };
                 cx.notify();
             })
             .ok();
@@ -3437,34 +3479,7 @@ impl Shell {
                                         d.text_color(if sung { p.outline } else { p.on_surface_variant })
                                     })
                                     .child(match self.lyric_ruby.get(i).cloned().flatten().filter(|_| furigana) {
-                                        // Japanese with kanji: each kanji run carries its reading,
-                                        // half the text size, centred right above it.
-                                        Some(pieces) => {
-                                            let small = (size * 0.5).max(11.);
-                                            h_flex()
-                                                .flex_wrap()
-                                                .items_end()
-                                                .text_size(px(size))
-                                                .line_height(px(size * 1.2))
-                                                .children(pieces.into_iter().map(|piece| {
-                                                    v_flex()
-                                                        .flex_none()
-                                                        .child(match piece.reading {
-                                                            Some(reading) => div()
-                                                                .w_full()
-                                                                .text_center()
-                                                                .text_size(px(small))
-                                                                .line_height(px(small * 1.15))
-                                                                .font_weight(FontWeight::NORMAL)
-                                                                .whitespace_nowrap()
-                                                                .child(reading),
-                                                            // Keeps every piece the same height, so text shares one baseline.
-                                                            None => div().h(px(small * 1.15)),
-                                                        })
-                                                        .child(div().w_full().text_center().whitespace_nowrap().child(piece.text))
-                                                }))
-                                                .into_any_element()
-                                        }
+                                        Some(pieces) => ruby_line(pieces, size).flex_wrap().into_any_element(),
                                         None => div()
                                             .text_size(px(size))
                                             .line_height(px(size * 1.4))
@@ -3574,6 +3589,18 @@ impl Shell {
                             } else {
                                 "This track has no lyrics on its source. Online lookup is off in Settings."
                             })
+                            .into_any_element(),
+                    ),
+                    Lyrics::Failed => (
+                        "Lookup failed",
+                        div()
+                            .px_8()
+                            .text_sm()
+                            .text_color(p.on_surface_variant)
+                            .child(
+                                "The lyrics service could not be reached. \
+                                 The app will try again the next time this track plays.",
+                            )
                             .into_any_element(),
                     ),
                     Lyrics::Unloaded | Lyrics::Loading => (
@@ -3824,9 +3851,16 @@ impl Shell {
         frame(band.child(credit).child(readout))
     }
 
-    /// Height of the lyric band: taller when a translation line is on.
+    /// Height of the lyric band: taller when a translation line is on, and
+    /// when the song's kanji carry their readings.
     fn visual_lyric_height(&self) -> f32 {
-        if self.settings.visual_translation && !self.lyric_translations.is_empty() { 128. } else { 96. }
+        let translation = if self.settings.visual_translation && !self.lyric_translations.is_empty() { 32. } else { 0. };
+        96. + translation + if self.has_furigana() { ruby_height(VISUAL_LYRIC_SIZE) } else { 0. }
+    }
+
+    /// Whether furigana are on and some line of these lyrics has them.
+    fn has_furigana(&self) -> bool {
+        self.settings.furigana && self.lyric_ruby.iter().any(Option::is_some)
     }
 
     /// The line being sung, under the visualiser. Only for timed lyrics; the
@@ -3843,6 +3877,9 @@ impl Shell {
         let english = now
             .and_then(|i| self.lyric_translations.get(i).cloned().flatten())
             .filter(|_| self.settings.visual_translation);
+        let furigana = self.has_furigana();
+        let ruby = now.and_then(|i| self.lyric_ruby.get(i).cloned().flatten()).filter(|_| furigana);
+        let line = div().max_w_full().font_family(DISPLAY_FONT);
         Some(
             v_flex()
                 .flex_none()
@@ -3850,16 +3887,17 @@ impl Shell {
                 .px_12()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .max_w_full()
-                        .font_family(DISPLAY_FONT)
-                        .text_size(px(30.))
-                        .line_height(px(40.))
+                .child(match ruby {
+                    Some(pieces) => line.overflow_hidden().child(ruby_line(pieces, VISUAL_LYRIC_SIZE)),
+                    None => line
+                        // Keeps lines without kanji level with those that have them.
+                        .when(furigana, |d| d.pt(px(ruby_height(VISUAL_LYRIC_SIZE))))
+                        .text_size(px(VISUAL_LYRIC_SIZE))
+                        .line_height(px(VISUAL_LYRIC_SIZE * if furigana { 1.2 } else { 4. / 3. }))
                         .text_center()
                         .truncate()
                         .child(text),
-                )
+                })
                 .children(reading.map(|reading| {
                     div().max_w_full().text_sm().text_color(p.on_surface_variant).truncate().child(reading)
                 }))

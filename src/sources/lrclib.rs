@@ -4,15 +4,19 @@
 
 use std::time::Duration;
 
+use anyhow::{Context as _, Result};
 use serde::Deserialize;
 
 use super::subsonic::encode;
+use crate::library::fold;
 
 const BASE: &str = "https://lrclib.net/api";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
+    track_name: Option<String>,
+    artist_name: Option<String>,
     #[serde(default)]
     instrumental: bool,
     synced_lyrics: Option<String>,
@@ -21,6 +25,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn title(&self) -> &str {
+        self.track_name.as_deref().unwrap_or_default()
+    }
+
     /// Timed lyrics when there are any, else plain ones.
     fn text(self) -> Option<String> {
         if self.instrumental {
@@ -30,21 +38,150 @@ impl Entry {
     }
 }
 
-fn get(url: &str) -> Option<String> {
+/// The reply to a request, or `None` when the database has no such song.
+fn get(url: &str) -> Result<Option<String>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .user_agent(concat!("symphh/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
-    agent.get(url).call().ok()?.body_mut().read_to_string().ok()
+    match agent.get(url).call() {
+        Ok(mut reply) => Ok(Some(reply.body_mut().read_to_string().context("reading LRCLIB's reply")?)),
+        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(err) => Err(err).context("asking LRCLIB"),
+    }
+}
+
+/// Where a guest credit ("feat. Someone") starts in a name, bracket included.
+fn guest_at(name: &str) -> Option<usize> {
+    // Changing only ASCII letters keeps every position the same.
+    let lower = name.to_ascii_lowercase();
+    lower.char_indices().map(|(at, _)| at).find(|&at| {
+        let Some(rest) = lower[at..].strip_prefix([' ', '(', '[']) else { return false };
+        let word = rest.split([' ', '.']).next().unwrap_or_default();
+        word.len() < rest.len() && matches!(word, "feat" | "ft" | "featuring")
+    })
+}
+
+/// A title without its guest credit: "Song (feat. Someone) (Remix)" is "Song (Remix)".
+fn without_guest(title: &str) -> String {
+    let Some(start) = guest_at(title) else { return title.trim().to_string() };
+    let (before, credit) = title.split_at(start);
+    let after = if credit.starts_with(['(', '[']) {
+        credit.find([')', ']']).map_or("", |end| &credit[end + 1..])
+    } else {
+        credit.find(['(', '[']).map_or("", |next| &credit[next..])
+    };
+    format!("{} {}", before.trim(), after.trim()).trim().to_string()
+}
+
+/// A title without anything in brackets or after a dash: "Song (Theme from
+/// a Film)" and "Song - Remastered" are both "Song".
+fn bare(title: &str) -> &str {
+    let end = [title.find(['(', '[']), title.find(" - ")].into_iter().flatten().min();
+    title[..end.unwrap_or(title.len())].trim()
+}
+
+/// What splits a list of artists. Some names contain these too ("AC/DC"), so
+/// a name is always tried whole first.
+const BETWEEN_ARTISTS: [&str; 8] = [";", ",", "/", "&", " x ", " X ", "×", "•"];
+
+/// The names to look a track up under, likeliest first. Servers join everyone
+/// credited, songwriters included, into one long text ("A feat. B • C • D"),
+/// which matches nothing; the song is filed under whoever comes first.
+fn main_artists(credit: &str) -> Vec<String> {
+    let first = credit.split(" • ").next().unwrap_or(credit);
+    let lead = first[..guest_at(first).unwrap_or(first.len())].trim();
+    let before = |separators: &[&str]| {
+        let end = separators.iter().filter_map(|s| lead.find(s)).min();
+        lead[..end.unwrap_or(lead.len())].trim().to_string()
+    };
+    let mut names: Vec<String> = Vec::new();
+    for name in [lead.to_string(), before(&BETWEEN_ARTISTS[..3]), before(&BETWEEN_ARTISTS)] {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Whether two names are the same but for case, accents, spaces and punctuation.
+fn same(a: &str, b: &str) -> bool {
+    let plain = |name: &str| match fold(name).replace(' ', "") {
+        // Nothing but punctuation, such as "!!!".
+        folded if folded.is_empty() => name.trim().to_string(),
+        folded => folded,
+    };
+    plain(a) == plain(b)
+}
+
+/// Whether `artist` is one of those credited in `credit`.
+fn credits(credit: &str, artist: &str) -> bool {
+    let mut parts = vec![credit.to_string()];
+    let mut rest = credit;
+    while let Some(at) = guest_at(rest) {
+        parts.push(rest[..at].to_string());
+        // Past the bracket or space, then past the word itself.
+        rest = rest[at + 1..].split_once([' ', '.']).map_or("", |(_, guests)| guests);
+        parts.push(rest.to_string());
+    }
+    for separator in BETWEEN_ARTISTS.into_iter().chain(["(", ")", "[", "]"]) {
+        let split: Vec<String> = parts.iter().flat_map(|p| p.split(separator)).map(str::to_string).collect();
+        parts.extend(split.into_iter().filter(|p| !p.trim().is_empty()));
+        parts.sort();
+        parts.dedup();
+    }
+    parts.iter().any(|part| same(part, artist))
+}
+
+/// Whether lyrics are written in a script other than Latin. Some English
+/// lines among them don't change that.
+fn in_original_script(text: &str) -> bool {
+    let letters = || text.chars().filter(|c| c.is_alphabetic());
+    letters().filter(|&c| c as u32 >= 0x250).count() * 10 > letters().count()
+}
+
+/// Whether lyrics might be a romanised copy: in Latin letters, and not
+/// clearly English. Spanish and the like can't be told apart from one here.
+pub fn may_be_romanised(text: &str) -> bool {
+    let lines: Vec<String> = crate::library::parse_lyrics(text).into_iter().map(|l| l.text).collect();
+    !in_original_script(text) && !super::translate::is_clearly_english(&lines)
+}
+
+/// The best match among versions of one song, in its original script when
+/// the first choice may be a romanised copy. At least half the versions have
+/// to be in that script: one alone among many is somebody's translation.
+fn best(entries: Vec<Entry>, secs: u32) -> Option<String> {
+    let fitting: Vec<Entry> = entries.into_iter().filter(|e| fits(e, secs)).collect();
+    let first = pick(fitting.clone(), secs)?;
+    if !may_be_romanised(&first) {
+        return Some(first);
+    }
+    let all = fitting.len();
+    let originals: Vec<Entry> =
+        fitting.into_iter().filter(|e| e.clone().text().is_some_and(|t| in_original_script(&t))).collect();
+    if originals.len() * 2 < all {
+        return Some(first);
+    }
+    Some(pick(originals, secs).filter(|original| keeps_timing(&first, original)).unwrap_or(first))
+}
+
+/// Whether going from one version to another does not lose the line times.
+fn keeps_timing(from: &str, to: &str) -> bool {
+    super::is_timed(to) || !super::is_timed(from)
+}
+
+/// Whether a search result has lyrics, for a recording of about this length.
+/// A very different length is most likely another recording.
+fn fits(entry: &Entry, secs: u32) -> bool {
+    !entry.instrumental
+        && (entry.synced_lyrics.is_some() || entry.plain_lyrics.is_some())
+        && (secs == 0 || entry.duration.is_none_or(|d| (d - secs as f32).abs() <= 10.))
 }
 
 /// Best match among search results: the one closest in length to the track.
 fn pick(entries: Vec<Entry>, secs: u32) -> Option<String> {
-    let mut candidates: Vec<Entry> = entries
-        .into_iter()
-        .filter(|e| !e.instrumental && (e.synced_lyrics.is_some() || e.plain_lyrics.is_some()))
-        .collect();
+    let mut candidates: Vec<Entry> = entries.into_iter().filter(|e| fits(e, secs)).collect();
     let distance = |e: &Entry| e.duration.map(|d| (d - secs as f32).abs()).unwrap_or(f32::MAX);
     candidates.sort_by(|a, b| {
         // Timed lyrics first, then the closest length.
@@ -52,32 +189,86 @@ fn pick(entries: Vec<Entry>, secs: u32) -> Option<String> {
             .partial_cmp(&(b.synced_lyrics.is_none(), distance(b)))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let best = candidates.into_iter().next()?;
-    // A very different length is most likely another recording.
-    if secs > 0 && best.duration.is_some_and(|d| (d - secs as f32).abs() > 10.) {
-        return None;
-    }
-    best.text()
+    candidates.into_iter().next()?.text()
 }
 
-/// Look a track up: first an exact match, then a search.
-pub fn lyrics(title: &str, artist: &str, album: &str, secs: u32) -> Option<String> {
-    if title.trim().is_empty() || artist.trim().is_empty() {
-        return None;
+/// Look a track up: first an exact match, then a search, then an exact match
+/// on any album. `artist` is the whole credit, as the track has it. An error
+/// means the database could not be asked, not that it lacks the song.
+pub fn lyrics(title: &str, artist: &str, album: &str, secs: u32) -> Result<Option<String>> {
+    look_up(title, artist, album, secs, get)
+}
+
+/// [`lyrics`], with the request left to `fetch`.
+fn look_up(
+    title: &str,
+    artist: &str,
+    album: &str,
+    secs: u32,
+    fetch: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    if title.trim().is_empty() {
+        return Ok(None);
     }
-    let exact = format!(
-        "{BASE}/get?track_name={}&artist_name={}&album_name={}&duration={secs}",
-        encode(title),
-        encode(artist),
-        encode(album),
-    );
-    if let Some(text) = get(&exact).and_then(|body| serde_json::from_str::<Entry>(&body).ok()).and_then(Entry::text)
-    {
-        return Some(text);
+    let short_title = without_guest(title);
+    for artist in main_artists(artist) {
+        let any_album = format!(
+            "{BASE}/get?track_name={}&artist_name={}&duration={secs}",
+            encode(title),
+            encode(&artist),
+        );
+        // It refuses a length outside this range; the search takes none.
+        let can_ask = (1..=3600).contains(&secs);
+        let reply = if can_ask { fetch(&format!("{any_album}&album_name={}", encode(album)))? } else { None };
+        let missed = can_ask && reply.is_none();
+        let mut romanised = None;
+        if let Some(body) = reply {
+            let entry: Entry = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
+            match entry.text() {
+                Some(text) if may_be_romanised(&text) => romanised = Some(text),
+                Some(text) => return Ok(Some(text)),
+                None => {}
+            }
+        }
+        let searched = fetch(&search_url(&short_title, &artist)).and_then(|body| {
+            let entries = body.map(|body| serde_json::from_str::<Vec<Entry>>(&body)).transpose();
+            Ok(entries.context("reading LRCLIB's reply")?.unwrap_or_default())
+        });
+        let entries = match (searched, &romanised) {
+            (Ok(entries), _) => entries,
+            // What there is already will do.
+            (Err(_), Some(_)) => return Ok(romanised),
+            (Err(err), None) => return Err(err),
+        };
+        // The search finds its words anywhere in a name, so "Love" brings up
+        // every song with love in its title. Keep only this song, preferring
+        // entries that name it exactly over "Song (Theme from a Film)".
+        let (exact, others): (Vec<Entry>, Vec<Entry>) = entries
+            .into_iter()
+            .filter(|e| credits(e.artist_name.as_deref().unwrap_or_default(), &artist))
+            .partition(|e| same(&without_guest(e.title()), &short_title));
+        let others = others.into_iter().filter(|e| same(bare(e.title()), &short_title)).collect();
+        let found = best(exact, secs).or_else(|| best(others, secs));
+        let found = match romanised {
+            Some(mine) => Some(found.filter(|t| in_original_script(t) && keeps_timing(&mine, t)).unwrap_or(mine)),
+            None => found,
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+        // It may be filed under another album, and too new for the search.
+        if missed && let Some(body) = fetch(&any_album)? {
+            let entry: Entry = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
+            if let Some(text) = entry.text() {
+                return Ok(Some(text));
+            }
+        }
     }
-    let search = format!("{BASE}/search?track_name={}&artist_name={}", encode(title), encode(artist));
-    let entries: Vec<Entry> = serde_json::from_str(&get(&search)?).ok()?;
-    pick(entries, secs)
+    Ok(None)
+}
+
+fn search_url(title: &str, artist: &str) -> String {
+    format!("{BASE}/search?track_name={}&artist_name={}", encode(title), encode(artist))
 }
 
 /// English-language lyrics for a track, if the database has a version of it
@@ -86,9 +277,12 @@ pub fn english_versions(title: &str, artist: &str, secs: u32) -> Vec<String> {
     if title.trim().is_empty() {
         return Vec::new();
     }
-    let search = format!("{BASE}/search?track_name={}&artist_name={}", encode(title), encode(artist));
-    let Some(body) = get(&search) else { return Vec::new() };
-    english_among(&body, secs)
+    main_artists(artist)
+        .iter()
+        .filter_map(|artist| get(&search_url(&without_guest(title), artist)).ok().flatten())
+        .map(|body| english_among(&body, secs))
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
 }
 
 /// The English entries in a search reply, timed ones first.
@@ -155,5 +349,161 @@ mod tests {
     fn instrumental_has_no_text() {
         let entry: Entry = serde_json::from_str(r#"{"instrumental": true, "plainLyrics": "x"}"#).unwrap();
         assert_eq!(entry.text(), None);
+    }
+
+    /// A stand-in for LRCLIB: `(title, artist, seconds, lyrics)` rows,
+    /// searched the way it does, by words found anywhere in a name.
+    fn database(rows: &[(&str, &str, u32, &str)], url: &str) -> Result<Option<String>> {
+        let param = |name: &str| {
+            let value = url.split(['?', '&']).find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).unwrap();
+            let mut bytes = Vec::new();
+            let mut rest = value.bytes();
+            while let Some(b) = rest.next() {
+                bytes.push(if b == b'%' {
+                    let hex = [rest.next().unwrap(), rest.next().unwrap()];
+                    u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap()
+                } else {
+                    b
+                });
+            }
+            String::from_utf8(bytes).unwrap()
+        };
+        let (title, artist) = (fold(&param("track_name")), fold(&param("artist_name")));
+        let has = |name: &str, wanted: &str| wanted.split(' ').all(|w| fold(name).split(' ').any(|n| n == w));
+        let json = |(t, a, secs, text): &(&str, &str, u32, &str)| {
+            serde_json::json!({"trackName": t, "artistName": a, "duration": secs, "plainLyrics": text})
+        };
+        if url.contains("/get?") {
+            let secs: u32 = param("duration").parse().unwrap();
+            let row = rows.iter().find(|r| fold(r.0) == title && fold(r.1) == artist && r.2.abs_diff(secs) <= 2);
+            return Ok(row.map(|r| json(r).to_string()));
+        }
+        let found: Vec<_> = rows.iter().filter(|r| has(r.0, &title) && has(r.1, &artist)).map(json).collect();
+        Ok(Some(serde_json::Value::from(found).to_string()))
+    }
+
+    fn found(rows: &[(&str, &str, u32, &str)], title: &str, artist: &str, secs: u32) -> Option<String> {
+        look_up(title, artist, "Album", secs, |url| database(rows, url)).unwrap()
+    }
+
+    #[test]
+    fn finds_songs_credited_to_several_artists() {
+        // Navidrome joins everyone credited, writers included, with bullets.
+        let long = "Pitbull feat. Chris Brown • Armando C. Perez • Carsten Shack • Sean Hurley";
+        for credited in ["Pitbull", "Pitbull feat. Chris Brown", "Pitbull/Chris Brown", "Chris Brown & Pitbull"] {
+            let rows = [("International Love", credited, 228, "made up")];
+            assert_eq!(found(&rows, "International Love", long, 227).as_deref(), Some("made up"), "{credited}");
+        }
+        let rows = [("Some Song", "First", 200, "made up")];
+        for artist in [
+            "First",
+            "First • Second",
+            "First; Second",
+            "First, Second & Third",
+            "First/ Second",
+            "First & Second",
+            "First x Second",
+            "First×Second",
+            "First ft. Second",
+            "First Featuring Second",
+            "First (feat. Second)",
+        ] {
+            assert_eq!(found(&rows, "Some Song", artist, 200).as_deref(), Some("made up"), "{artist}");
+        }
+    }
+
+    #[test]
+    fn keeps_names_that_contain_a_separator_whole() {
+        for name in ["Fear, and Loathing in Las Vegas", "AC/DC", "Soap&Skin", "Daisy×Daisy", "Daft Punk"] {
+            let rows = [("Some Song", name, 200, "made up")];
+            assert_eq!(found(&rows, "Some Song", &format!("{name} • Writer"), 200).as_deref(), Some("made up"));
+        }
+    }
+
+    #[test]
+    fn finds_titles_that_name_the_guest() {
+        for (ours, theirs) in [
+            ("Some Song (feat. Guest)", "Some Song"),
+            ("Some Song", "Some Song (feat. Guest)"),
+            ("Some Song [ft. Guest] (Remix)", "Some Song (Remix) [feat. Guest]"),
+            ("Some Song feat. Guest", "Some Song"),
+            ("Some Song", "Some Song (Theme from a Film)"),
+        ] {
+            let rows = [(theirs, "First", 200, "made up")];
+            assert_eq!(found(&rows, ours, "First • Guest", 200).as_deref(), Some("made up"), "{ours} / {theirs}");
+        }
+    }
+
+    #[test]
+    fn rejects_other_songs_that_share_words() {
+        let rows = [
+            ("International Love", "Pitbull", 200, "another title"),
+            ("Love", "Pitbull Terriers", 200, "another artist"),
+            ("Love", "Pitbull", 260, "another length"),
+        ];
+        assert_eq!(found(&rows, "Love", "Pitbull feat. Chris Brown • Writer", 200), None);
+        // A writer's own song of the same name is not this one.
+        let rows = [("Love", "Writer", 200, "the writer's")];
+        assert_eq!(found(&rows, "Love", "Pitbull • Writer", 200), None);
+    }
+
+    #[test]
+    fn searches_when_the_length_is_one_the_exact_lookup_refuses() {
+        let rows = [("Song", "First", 4000, "made up")];
+        for secs in [0, 4000] {
+            let text = look_up("Song", "First • Second", "Album", secs, |url| {
+                anyhow::ensure!(!url.contains("/get?"), "400");
+                database(&rows, url)
+            });
+            assert_eq!(text.unwrap().as_deref(), Some("made up"));
+        }
+    }
+
+    #[test]
+    fn finds_a_song_filed_under_another_album() {
+        // The search does not list new songs for a while.
+        let entry = r#"{"trackName":"Song","artistName":"First","duration":201,"syncedLyrics":"[00:01.00]made up"}"#;
+        let reply = |url: &str| match url.contains("/search?") {
+            true => Ok(Some("[]".to_string())),
+            false => Ok((!url.contains("album_name=")).then(|| entry.to_string())),
+        };
+        let text = look_up("Song", "First • Second", "Album", 200, reply).unwrap();
+        assert_eq!(text.as_deref(), Some("[00:01.00]made up"));
+        // Without a length there is nothing to tell recordings apart by.
+        assert_eq!(look_up("Song", "First", "Album", 0, reply).unwrap(), None);
+    }
+
+    const ROMANISED: &str = "tooi sora ni hoshi ga hikaru\nboku wa hitori de aruite iku";
+    const ORIGINAL: &str = "遠い空に星が光る\n僕は一人で歩いて行く";
+
+    #[test]
+    fn prefers_the_original_script_to_a_romanised_copy() {
+        // The first row is what the exact lookup gives.
+        let rows = [("Song", "First", 200, ROMANISED), ("Song", "First", 201, ORIGINAL)];
+        assert_eq!(found(&rows, "Song", "First", 200).as_deref(), Some(ORIGINAL));
+        // The same when only the search finds anything.
+        let rows = [("Song", "First & Second", 200, ROMANISED), ("Song", "First & Second", 204, ORIGINAL)];
+        assert_eq!(found(&rows, "Song", "First", 200).as_deref(), Some(ORIGINAL));
+        // Romanised is better than nothing, or than another recording.
+        let rows = [("Song", "First", 200, ROMANISED), ("Song", "First", 300, ORIGINAL)];
+        assert_eq!(found(&rows, "Song", "First", 200).as_deref(), Some(ROMANISED));
+    }
+
+    #[test]
+    fn a_lone_translation_does_not_replace_the_original() {
+        let spanish = "camino solo por la noche\nbuscando una luz en el cielo";
+        let rows =
+            [("Song", "First", 200, spanish), ("Song", "First", 201, spanish), ("Song", "First", 200, ORIGINAL)];
+        assert_eq!(found(&rows, "Song", "First", 200).as_deref(), Some(spanish));
+        let english = "I walk alone in the night\nand you are in my mind";
+        let rows = [("Song", "First", 200, english), ("Song", "First", 200, ORIGINAL)];
+        assert_eq!(found(&rows, "Song", "First", 200).as_deref(), Some(english));
+    }
+
+    #[test]
+    fn a_failed_request_is_not_a_missing_song() {
+        assert!(look_up("Song", "First", "Album", 200, |_| anyhow::bail!("offline")).is_err());
+        assert!(look_up("Song", "First", "Album", 200, |_| Ok(Some("<html>".into()))).is_err());
+        assert_eq!(found(&[], "Song", "First", 200), None);
     }
 }

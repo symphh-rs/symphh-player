@@ -139,7 +139,7 @@ struct SearchText {
 
 /// Text as search compares it: lower case, accents removed (so "jaa" finds
 /// "Jää"), and punctuation turned into spaces (so "dont stop" finds "Don't Stop").
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let mut out = String::with_capacity(text.len());
     for c in text.nfkd() {

@@ -41,16 +41,47 @@ fn japanese_segmenter() -> Option<&'static lindera::segmenter::Segmenter> {
         .as_ref()
 }
 
+/// A Japanese line split into words, each with its dictionary entry's fields.
+///
+/// ASCII punctuation is kept out of the dictionary's sight. It does not know
+/// it and takes it for a noun, which makes the word after it look like the end
+/// of a compound: the 心 (こころ) in "(hey!)心" would be read しん, as in 好奇心.
+fn japanese_words(line: &str) -> Option<Vec<(String, Vec<String>)>> {
+    let segmenter = japanese_segmenter()?;
+    let mut words = Vec::new();
+    let mut rest = line;
+    while let Some(first) = rest.chars().next() {
+        let punctuation = first.is_ascii_punctuation();
+        let end = rest.find(|c: char| c.is_ascii_punctuation() != punctuation).unwrap_or(rest.len());
+        let (part, after) = rest.split_at(end);
+        rest = after;
+        if punctuation {
+            words.push((part.to_string(), Vec::new()));
+            continue;
+        }
+        // The splitter leaves out spaces; put back whatever it skipped.
+        let mut done = 0;
+        for token in segmenter.segment(std::borrow::Cow::Borrowed(part)).ok()?.iter_mut() {
+            if token.byte_start > done {
+                words.push((part[done..token.byte_start].to_string(), Vec::new()));
+            }
+            done = token.byte_end;
+            let details = token.details().iter().map(|d| d.to_string()).collect();
+            words.push((token.surface.to_string(), details));
+        }
+        if done < part.len() {
+            words.push((part[done..].to_string(), Vec::new()));
+        }
+    }
+    Some(words)
+}
+
 /// A Japanese line read word by word with the dictionary.
 fn japanese_line(line: &str) -> Option<String> {
-    let segmenter = japanese_segmenter()?;
-    let mut tokens = segmenter.segment(std::borrow::Cow::Borrowed(line)).ok()?;
     // Words as (kana reading or literal text, is it Japanese). Endings that
     // belong to the word before them are appended to it.
     let mut words: Vec<(String, bool)> = Vec::new();
-    for token in tokens.iter_mut() {
-        let surface = token.surface.to_string();
-        let details: Vec<String> = token.details().iter().map(|d| d.to_string()).collect();
+    for (surface, details) in japanese_words(line)? {
         let field = |i: usize| details.get(i).map(String::as_str).filter(|d| *d != "*");
         let japanese = surface.chars().any(|c| is_kana(c) || is_han(c));
         if !japanese {
@@ -154,8 +185,6 @@ pub fn furigana(line: &str) -> Option<Vec<Ruby>> {
     if !line.chars().any(is_han) {
         return None;
     }
-    let segmenter = japanese_segmenter()?;
-    let mut tokens = segmenter.segment(std::borrow::Cow::Borrowed(line)).ok()?;
     let mut out: Vec<Ruby> = Vec::new();
     let plain = |out: &mut Vec<Ruby>, text: &str| {
         if text.is_empty() {
@@ -166,15 +195,14 @@ pub fn furigana(line: &str) -> Option<Vec<Ruby>> {
             _ => out.push(Ruby { text: text.to_string(), reading: None }),
         }
     };
-    for token in tokens.iter_mut() {
-        let surface = token.surface.to_string();
-        let reading = token.details().get(7).map(|d| d.to_string()).filter(|d| d != "*");
+    for (surface, details) in japanese_words(line)? {
+        let reading = details.get(7).filter(|d| *d != "*");
         let (Some(reading), true) = (reading, surface.chars().any(is_han)) else {
             plain(&mut out, &surface);
             continue;
         };
         let word: Vec<char> = surface.chars().collect();
-        let said: Vec<char> = to_hiragana(&reading).chars().collect();
+        let said: Vec<char> = to_hiragana(reading).chars().collect();
         let same = |a: char, b: char| is_kana(a) && to_hiragana(&a.to_string()) == b.to_string();
         // Peel kana the word shares with its reading off both ends.
         let mut head = 0;
@@ -438,6 +466,24 @@ mod tests {
         assert_eq!(romanize("東京へ行った", true).as_deref(), Some("toukyou e itta"));
         assert_eq!(romanize("私は音楽が好きです", true).as_deref(), Some("watashi wa ongaku ga suki desu"));
         assert_eq!(romanize("ありがとう、world", true).as_deref(), Some("arigatou、world"));
+    }
+
+    #[test]
+    fn punctuation_does_not_change_the_word_after_it() {
+        // Alone this is こころ; しん is how it reads at the end of a compound.
+        assert_eq!(romanize("(hey!)心を開いて", true).as_deref(), Some("(hey!)kokoro o hiraite"));
+        assert_eq!(furigana("(hey!)心").unwrap().last().unwrap().reading.as_deref(), Some("こころ"));
+        assert_eq!(romanize("好奇心", true).as_deref(), Some("koukishin"));
+    }
+
+    #[test]
+    fn spaces_survive() {
+        let text = |line: &str| furigana(line).unwrap().into_iter().map(|r| r.text).collect::<String>();
+        for line in ["廻れ 廻れ時代の", "(Hey you, hey!) 心 ", "君と  going home 東京　へ"] {
+            assert_eq!(text(line), line);
+        }
+        assert_eq!(romanize("廻れ 廻れ時代の", true).as_deref(), Some("maware maware jidai no"));
+        assert_eq!(romanize("(one, two) 心", true).as_deref(), Some("(one, two) kokoro"));
     }
 
     #[test]

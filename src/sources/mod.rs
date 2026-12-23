@@ -85,6 +85,10 @@ fn lyrics_cache(track: &Track, kind: &str) -> Result<PathBuf> {
 /// How long a "this track has no lyrics" answer is trusted before asking again.
 const NO_LYRICS_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
+/// File extension marking such an answer. Change it when the lookup gets
+/// better at finding songs, so that earlier misses are asked again.
+const NO_LYRICS_MARK: &str = "none2";
+
 /// Where the lyrics being shown came from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LyricsOrigin {
@@ -104,7 +108,7 @@ pub struct FoundLyrics {
 }
 
 /// Read a cached answer, or work it out with `fetch` and remember it. A
-/// "nothing there" answer is remembered for a week too.
+/// "nothing there" answer is remembered for a week too; a failure is not.
 fn remembered(track: &Track, kind: &str, fetch: impl FnOnce() -> Result<Option<String>>) -> Result<Option<String>> {
     let cache = lyrics_cache(track, kind).ok();
     if let Some(text) = cache.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
@@ -112,7 +116,7 @@ fn remembered(track: &Track, kind: &str, fetch: impl FnOnce() -> Result<Option<S
             return Ok(Some(text));
         }
     }
-    let marker = cache.as_ref().map(|path| path.with_extension("none"));
+    let marker = cache.as_ref().map(|path| path.with_extension(NO_LYRICS_MARK));
     let recently_none = marker
         .as_ref()
         .and_then(|path| std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok())
@@ -134,6 +138,36 @@ fn remembered(track: &Track, kind: &str, fetch: impl FnOnce() -> Result<Option<S
         _ => {}
     }
     Ok(found)
+}
+
+/// A track's lyrics from LRCLIB, asked once and then remembered.
+fn online_lyrics(track: &Track) -> Result<Option<String>> {
+    let cache = lyrics_cache(track, "online").ok();
+    // Marks an answer from a lookup that prefers the original script. One
+    // saved before it did may be a romanised copy, so that is asked again.
+    let marker = cache.as_ref().map(|path| path.with_extension("checked"));
+    let ask = || {
+        let found = lrclib::lyrics(&track.title, &track.artist, &track.album, track.secs)?;
+        if let Some(marker) = &marker {
+            let _ = std::fs::write(marker, b"");
+        }
+        Ok(found)
+    };
+    let found = remembered(track, "online", ask)?;
+    let checked = marker.as_ref().is_none_or(|marker| marker.exists());
+    if checked || !found.as_deref().is_some_and(lrclib::may_be_romanised) {
+        return Ok(found);
+    }
+    match ask() {
+        Ok(Some(text)) => {
+            if let Some(path) = &cache {
+                let _ = write_atomically(path, text.as_bytes());
+            }
+            Ok(Some(text))
+        }
+        // Keep what there was.
+        _ => Ok(found),
+    }
 }
 
 /// Lyrics for a track, or `None` if there are none.
@@ -164,16 +198,19 @@ pub fn lyrics(
         }
         _ => None,
     };
+    let has_own = provided.is_some();
     let from_online = || {
-        remembered(track, "online", || {
-            // Multi-artist tags ("A; B, C") rarely match; LRCLIB knows the first artist.
-            let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
-            Ok(lrclib::lyrics(&track.title, artist, &track.album, track.secs))
-        })
+        match online_lyrics(track) {
+            // Being offline is no reason to hide the lyrics the track has.
+            Err(err) if has_own => {
+                log::warn!("online lyrics: {err:#}");
+                Ok(None)
+            }
+            found => found,
+        }
     };
     let own = |text: String| FoundLyrics { text, origin: LyricsOrigin::Provided, other: true };
     let fetched = |text: String, other: bool| FoundLyrics { text, origin: LyricsOrigin::Online, other };
-    let has_own = provided.is_some();
     Ok(match choice {
         LyricsChoice::Provided if has_own => provided.map(own),
         // Asking for the online ones by hand works even with automatic lookups off.
@@ -212,8 +249,7 @@ pub fn english(
         return Ok(done);
     }
     if !machine_only {
-        let artist = track.artist.split([';', ',']).next().unwrap_or(&track.artist).trim();
-        for version in lrclib::english_versions(&track.title, artist, track.secs) {
+        for version in lrclib::english_versions(&track.title, &track.artist, track.secs) {
             let aligned = crate::library::align(original, &crate::library::parse_lyrics(&version));
             // Some "English" entries are the same lyrics in Latin letters; skip those.
             if let Some(lines) = aligned.filter(|lines| translate::is_real_english(&texts, lines)) {
