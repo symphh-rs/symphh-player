@@ -273,3 +273,14 @@ jobs:
           sha256sum * > ../SHA256SUMS
           cat ../SHA256SUMS
           gh release upload "$TAG" ../SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+
+  aur:
+    name: Update the Arch package
+    # Not when an older tag is built again: that would take the package back.
+    needs: checksums
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/aur.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}

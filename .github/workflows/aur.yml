@@ -1,0 +1,71 @@
+# Publishes a release as the Arch package symphh-bin on the AUR
+# (aur.archlinux.org). The release workflow calls this after each new version.
+# To publish one by hand:
+#
+#   gh workflow run aur.yml -f tag=v0.0.6-beta
+#
+# It needs the secret AUR_SSH_KEY: a private SSH key whose public half is in
+# the AUR account that owns the package. Without it nothing is published.
+name: Arch package
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      AUR_SSH_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The version tag to publish, such as v0.0.6-beta
+        required: true
+
+permissions:
+  contents: read
+
+# Two at once would push over each other.
+concurrency:
+  group: aur
+
+jobs:
+  publish:
+    name: Publish to the AUR
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Update symphh-bin
+        run: |
+          if [ -z "$AUR_SSH_KEY" ]; then
+            echo "::notice::There is no AUR_SSH_KEY secret, so the Arch package was not updated."
+            exit 0
+          fi
+          file="symphh-${TAG#v}-linux-x86_64.tar.gz"
+          sha256=$(gh release view "$TAG" --json assets --jq ".assets[] | select(.name == \"$file\") | .digest")
+
+          mkdir -p ~/.ssh
+          (umask 077 && printf '%s\n' "$AUR_SSH_KEY" > ~/.ssh/aur)
+          # The key listed on aur.archlinux.org: SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4
+          echo "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN" > ~/.ssh/aur_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/aur_hosts -o StrictHostKeyChecking=yes"
+
+          # For a package that isn't there yet, this gives an empty repository.
+          git clone ssh://aur@aur.archlinux.org/symphh-bin.git package
+          packaging/aur/render.sh "$TAG" "${sha256#sha256:}" package
+          cd package
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "The package is already at $TAG."
+            exit 0
+          fi
+          git -c user.name="sympHH releases" -c user.email="actions@users.noreply.github.com" \
+            commit -m "Update to ${TAG#v}"
+          git push origin HEAD:master
