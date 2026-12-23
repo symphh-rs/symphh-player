@@ -7262,6 +7262,7 @@ version = "0.0.4-beta"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
+ "embed-resource",
  "gpui-kit",
  "image",
  "keepawake",
@@ -7280,6 +7281,7 @@ dependencies = [
  "souvlaki",
  "unicode-normalization",
  "ureq",
+ "windows-registry 0.6.1",
 ]
 
 [[package]]

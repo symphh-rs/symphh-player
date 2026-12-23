@@ -32,6 +32,13 @@ souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"
 unicode-normalization = "0.1"
 ureq = "3.6.0"
 
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6.1"
+
+[build-dependencies]
+# Compiles packaging/windows/symphh.rc. GPUI uses the same one.
+embed-resource = "3.0"
+
 # When we need our own GPUI changes: fork github.com/zed-industries/gpui, put our
 # commits on a `symphh` branch, and uncomment below. Patch every GPUI crate we
 # change (crate names in that repo: gpui, gpui_platform, gpui-macros,

@@ -116,7 +116,8 @@ jobs:
           mkdir -p "$dir/icons"
           cp target/release/symphh LICENSE README.md "$dir/"
           cp packaging/linux/install.sh packaging/linux/symphh.desktop "$dir/"
-          cp assets/symphh-64.png assets/symphh-128.png assets/symphh-256.png assets/symphh-512.png "$dir/icons/"
+          # Every size up to 512; the 1024 one is for macOS.
+          cp assets/symphh.svg assets/symphh-??.png assets/symphh-???.png "$dir/icons/"
           tar -czf "dist/$dir.tar.gz" "$dir"
 
       - name: Package for macOS
@@ -131,15 +132,20 @@ jobs:
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp target/release/symphh "$app/Contents/MacOS/symphh"
           sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
-          # The icon, in the sizes macOS wants.
+          # The icon, in the sizes macOS wants. Tags before 0.0.5 lack some of
+          # the drawings; theirs are scaled down from the largest they have.
           set="symphh.iconset"
           mkdir "$set"
-          for size in 16 32 128 256 512; do
-            sips -z "$size" "$size" assets/symphh-512.png --out "$set/icon_${size}x${size}.png" >/dev/null
-            double=$((size * 2))
-            if [ "$double" -le 512 ]; then
-              sips -z "$double" "$double" assets/symphh-512.png --out "$set/icon_${size}x${size}@2x.png" >/dev/null
+          icon() {
+            if [ -f "assets/symphh-$1.png" ]; then
+              cp "assets/symphh-$1.png" "$set/$2.png"
+            elif [ "$1" -le 512 ]; then
+              sips -z "$1" "$1" assets/symphh-512.png --out "$set/$2.png" >/dev/null
             fi
+          }
+          for size in 16 32 128 256 512; do
+            icon "$size" "icon_${size}x${size}"
+            icon $((size * 2)) "icon_${size}x${size}@2x"
           done
           iconutil -c icns "$set" -o "$app/Contents/Resources/symphh.icns"
           # Not signed with a developer certificate; an ad-hoc signature lets it run.
@@ -149,6 +155,17 @@ jobs:
           # and fails with "No space left on device".
           hdiutil create -volname sympHH -srcfolder stage -ov -format UDZO -fs HFS+ -size 400m \
             "dist/symphh-$version-${{ matrix.name }}.dmg"
+
+      # The icon is compiled in together with these. Tags before 0.0.5 have neither.
+      - name: Check what Windows shows for the program
+        if: runner.os == 'Windows' && hashFiles('packaging/windows/symphh.rc') != ''
+        shell: pwsh
+        run: |
+          $info = (Get-Item target\release\symphh.exe).VersionInfo
+          $info | Format-List FileDescription, ProductName, CompanyName, FileVersion, ProductVersion, OriginalFilename, InternalName
+          if ($info.FileDescription -ne 'sympHH' -or "v$($info.ProductVersion)" -ne $env:TAG) {
+            throw "symphh.exe calls itself '$($info.FileDescription)' $($info.ProductVersion), not sympHH $env:TAG"
+          }
 
       - name: Package for Windows
         if: runner.os == 'Windows'

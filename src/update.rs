@@ -21,6 +21,11 @@ use sha2::{Digest, Sha256};
 pub const REPOSITORY: &str = "symphh-rs/symphh-player";
 pub const RELEASES_PAGE: &str = "https://github.com/symphh-rs/symphh-player/releases";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// Where the Windows installer lists sympHH among the installed apps: its
+/// `AppId` in `packaging/windows/symphh.iss`, plus Inno Setup's `_is1`.
+#[cfg(any(windows, test))]
+pub const UNINSTALL_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0B6C2E-7B1D-4E55-9E0B-5C3F2D0A51A7}_is1";
 
 /// The release file for the system this copy was built for, if releases
 /// carry one.
@@ -299,13 +304,33 @@ pub fn install_staged() -> Result<Option<PathBuf>> {
 }
 
 /// Tidy up after an earlier update: the previous program file, kept only
-/// until the new one has started once.
+/// until the new one has started once, and the version Windows lists.
 pub fn clean_up() {
+    #[cfg(windows)]
+    if let Err(err) = list_version() {
+        eprintln!("symphh: could not correct the version in the installed apps list: {err:#}");
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(name) = exe.file_name() {
             let _ = std::fs::remove_file(exe.with_file_name(format!("{}.old", name.to_string_lossy())));
         }
     }
+}
+
+/// Correct the version in Windows' list of installed apps. The installer
+/// wrote it, and an update since then only replaced the program file.
+#[cfg(windows)]
+fn list_version() -> Result<()> {
+    let mut access = windows_registry::CURRENT_USER.options();
+    // No entry: this copy did not come from the installer.
+    let Ok(entry) = access.read().write().open(UNINSTALL_KEY) else { return Ok(()) };
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let installed = Path::new(&entry.get_string("InstallLocation")?).canonicalize()?;
+    // The entry may be about another copy than this one.
+    if exe.parent() == Some(&installed) && entry.get_string("DisplayVersion")? != CURRENT {
+        entry.set_string("DisplayVersion", CURRENT)?;
+    }
+    Ok(())
 }
 
 /// Start the program again and leave this copy. Only returns on failure.

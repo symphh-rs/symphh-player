@@ -1,0 +1,39 @@
+// What Windows shows for symphh.exe: its icon, and the name, version and
+// publisher in Task Manager, Explorer and the file's Properties.
+//
+// build.rs fills in the version from Cargo.toml and compiles this. The
+// application manifest is not here: GPUI brings it.
+
+// GPUI looks for the window's icon under this number.
+1 ICON "symphh.ico"
+
+1 VERSIONINFO
+FILEVERSION @NUMBERS@
+PRODUCTVERSION @NUMBERS@
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // US English, Unicode.
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "sympHH contributors"
+            // The name Task Manager lists the program under.
+            VALUE "FileDescription", "sympHH"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "symphh"
+            VALUE "LegalCopyright", "sympHH contributors. GNU General Public License, version 3."
+            VALUE "OriginalFilename", "symphh.exe"
+            VALUE "ProductName", "sympHH"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
