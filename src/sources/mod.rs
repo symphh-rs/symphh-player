@@ -299,9 +299,9 @@ fn drop_cached_placeholders(covers: std::collections::HashSet<&Path>) {
 /// How long a "there is no cover" answer is trusted before asking again.
 const NO_COVER_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
-/// File extension marking such an answer. Not the earlier "none", which was
-/// also left when the lookup merely failed, so those are asked again.
-const NO_COVER_MARK: &str = "none2";
+/// File extension marking such an answer. Change it when the lookup gets
+/// better at finding albums, so that earlier misses are asked again.
+const NO_COVER_MARK: &str = "none3";
 
 fn mark_no_cover(cover: &Path) {
     let _ = std::fs::write(cover.with_extension(NO_COVER_MARK), b"");

@@ -77,7 +77,7 @@ fn without_guest(title: &str) -> String {
 
 /// A title without anything in brackets or after a dash: "Song (Theme from
 /// a Film)" and "Song - Remastered" are both "Song".
-fn bare(title: &str) -> &str {
+pub(super) fn bare(title: &str) -> &str {
     let end = [title.find(['(', '[']), title.find(" - ")].into_iter().flatten().min();
     title[..end.unwrap_or(title.len())].trim()
 }
@@ -106,7 +106,7 @@ fn main_artists(credit: &str) -> Vec<String> {
 }
 
 /// Whether two names are the same but for case, accents, spaces and punctuation.
-fn same(a: &str, b: &str) -> bool {
+pub(super) fn same(a: &str, b: &str) -> bool {
     let plain = |name: &str| match fold(name).replace(' ', "") {
         // Nothing but punctuation, such as "!!!".
         folded if folded.is_empty() => name.trim().to_string(),
