@@ -64,7 +64,7 @@ fn guest_at(name: &str) -> Option<usize> {
 }
 
 /// A title without its guest credit: "Song (feat. Someone) (Remix)" is "Song (Remix)".
-fn without_guest(title: &str) -> String {
+pub(super) fn without_guest(title: &str) -> String {
     let Some(start) = guest_at(title) else { return title.trim().to_string() };
     let (before, credit) = title.split_at(start);
     let after = if credit.starts_with(['(', '[']) {
@@ -89,7 +89,7 @@ const BETWEEN_ARTISTS: [&str; 8] = [";", ",", "/", "&", " x ", " X ", "×", "•
 /// The names to look a track up under, likeliest first. Servers join everyone
 /// credited, songwriters included, into one long text ("A feat. B • C • D"),
 /// which matches nothing; the song is filed under whoever comes first.
-fn main_artists(credit: &str) -> Vec<String> {
+pub(super) fn main_artists(credit: &str) -> Vec<String> {
     let first = credit.split(" • ").next().unwrap_or(credit);
     let lead = first[..guest_at(first).unwrap_or(first.len())].trim();
     let before = |separators: &[&str]| {
@@ -153,7 +153,7 @@ pub(super) fn same(a: &str, b: &str) -> bool {
 }
 
 /// Whether `artist` is one of those credited in `credit`.
-fn credits(credit: &str, artist: &str) -> bool {
+pub(super) fn credits(credit: &str, artist: &str) -> bool {
     let mut parts = vec![credit.to_string()];
     let mut rest = credit;
     while let Some(at) = guest_at(rest) {
@@ -173,7 +173,7 @@ fn credits(credit: &str, artist: &str) -> bool {
 
 /// Whether lyrics are written in a script other than Latin. Some English
 /// lines among them don't change that.
-fn in_original_script(text: &str) -> bool {
+pub(super) fn in_original_script(text: &str) -> bool {
     let letters = || text.chars().filter(|c| c.is_alphabetic());
     letters().filter(|&c| c as u32 >= 0x250).count() * 10 > letters().count()
 }
@@ -233,7 +233,29 @@ fn pick(entries: Vec<Entry>, secs: u32) -> Option<String> {
 /// on any album. `artist` is the whole credit, as the track has it. An error
 /// means the database could not be asked, not that it lacks the song.
 pub fn lyrics(title: &str, artist: &str, album: &str, secs: u32) -> Result<Option<String>> {
-    look_up(title, artist, album, secs, get)
+    by_any_name(title, artist, album, secs, get)
+}
+
+/// [`look_up`], and when the database lacks the song, again under the title it
+/// has where it comes from.
+fn by_any_name(
+    title: &str,
+    artist: &str,
+    album: &str,
+    secs: u32,
+    fetch: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let found = look_up(title, artist, album, secs, &fetch)?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    // LRCLIB has answered, so a refusal here only means no other name.
+    let Ok(Some(original)) = super::original::name(title, artist, secs, &fetch) else { return Ok(None) };
+    let found = look_up(&original.title, &original.artist, album, secs, &fetch)?;
+    if found.is_some() || same(&original.artist, artist) {
+        return Ok(found);
+    }
+    look_up(&original.title, artist, album, secs, &fetch)
 }
 
 /// [`lyrics`], with the request left to `fetch`.
@@ -623,5 +645,44 @@ mod tests {
         assert!(look_up("Song", "First", "Album", 200, |_| anyhow::bail!("offline")).is_err());
         assert!(look_up("Song", "First", "Album", 200, |_| Ok(Some("<html>".into()))).is_err());
         assert_eq!(found(&[], "Song", "First", 200), None);
+    }
+
+    /// LRCLIB with `rows`, and Apple's catalogue with one song in it.
+    fn everywhere(rows: &[(&str, &str, u32, &str)], url: &str) -> Result<Option<String>> {
+        if !url.contains("itunes.apple.com") {
+            return database(rows, url);
+        }
+        let (title, artist) = if url.contains("/search?") { ("Falling Star", "Hana") } else { ("流れる星", "花") };
+        let song = serde_json::json!({"trackId": 4, "trackName": title, "artistName": artist,
+            "trackTimeMillis": 200_400, "primaryGenreName": "J-Pop"});
+        Ok(Some(serde_json::json!({ "results": [song] }).to_string()))
+    }
+
+    #[test]
+    fn finds_a_translated_title_under_its_original_one() {
+        let ask = |rows: &[(&str, &str, u32, &str)]| {
+            by_any_name("Falling Star", "Hana", "Album", 200, |url| everywhere(rows, url)).unwrap()
+        };
+        assert_eq!(ask(&[("流れる星", "花", 200, ORIGINAL)]).as_deref(), Some(ORIGINAL));
+        // Filed with the artist's name as the file has it.
+        assert_eq!(ask(&[("流れる星", "Hana", 200, ORIGINAL)]).as_deref(), Some(ORIGINAL));
+        // Someone else's song of that name, and another recording.
+        assert_eq!(ask(&[("流れる星", "Taro", 200, ORIGINAL), ("流れる星", "花", 300, ORIGINAL)]), None);
+    }
+
+    #[test]
+    fn asks_apple_only_when_lrclib_has_nothing() {
+        let rows = [("Falling Star", "Hana", 200, ORIGINAL)];
+        let found = by_any_name("Falling Star", "Hana", "Album", 200, |url| {
+            assert!(!url.contains("apple"), "{url}");
+            database(&rows, url)
+        });
+        assert_eq!(found.unwrap().as_deref(), Some(ORIGINAL));
+        // Apple failing is no worse than Apple not knowing the song.
+        let found = by_any_name("Falling Star", "Hana", "Album", 200, |url| match url.contains("apple") {
+            true => anyhow::bail!("refused"),
+            false => database(&[], url),
+        });
+        assert_eq!(found.unwrap(), None);
     }
 }

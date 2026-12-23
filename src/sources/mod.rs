@@ -6,6 +6,7 @@ pub mod jellyfin;
 pub mod coverart;
 pub mod local;
 pub mod lrclib;
+mod original;
 pub mod subsonic;
 pub mod translate;
 
@@ -89,7 +90,7 @@ const NO_LYRICS_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3
 
 /// File extension marking such an answer. Change it when the lookup gets
 /// better at finding songs, so that earlier misses are asked again.
-const NO_LYRICS_MARK: &str = "none2";
+const NO_LYRICS_MARK: &str = "none3";
 
 /// Where the lyrics being shown came from.
 #[derive(Clone, Copy, Debug, PartialEq)]

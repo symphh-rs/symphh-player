@@ -107,8 +107,9 @@ const SHORTCUTS: [(&str, &str); 24] = [
 ];
 
 /// Free services sympHH asks for things, run by other people at their own cost.
-const ABOUT_SERVICES: [(&str, &str, &str); 5] = [
+const ABOUT_SERVICES: [(&str, &str, &str); 6] = [
     ("LRCLIB", "Lyrics, timed and plain, from a free and open database kept up by its community.", "https://lrclib.net"),
+    ("Apple Music catalogue", "Original titles of songs known by a translated one, to find their lyrics.", "https://music.apple.com"),
     ("MusicBrainz", "The open music encyclopedia, used to find which release an album is.", "https://musicbrainz.org"),
     ("Cover Art Archive", "Album covers, a joint project of MusicBrainz and the Internet Archive.", "https://coverartarchive.org"),
     ("MyMemory", "Machine translation of lyrics, within its free daily allowance.", "https://mymemory.translated.net"),
@@ -4800,7 +4801,7 @@ impl Shell {
                 card("Library")
                     .child(setting_row(
                         "Fetch missing lyrics and covers",
-                        "Looks them up online (lrclib.net, MusicBrainz) when a track's source has none. \
+                        "Looks them up online (lrclib.net, Apple, MusicBrainz) when a track's source has none. \
                          Sends only the title, artist and album.",
                         Switch::new("auto-fetch")
                             .checked(self.settings.auto_fetch)
