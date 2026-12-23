@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::{Theme, ThemeConfig, ThemeMode};
 use gpui_kit::*;
-use material_colors::color::Rgb;
+pub use material_colors::color::Rgb;
 use material_colors::theme::ThemeBuilder;
 
 use crate::config::{ColorStyle, ThemeChoice};
@@ -68,6 +68,201 @@ impl Palette {
     pub fn hover(&self) -> Hsla {
         self.on_surface.opacity(0.08)
     }
+}
+
+/// The main colours of a picture, at most five that are clearly different.
+/// Shades of one colour count once. Greys only count when there is little else.
+fn top_colours(pixels: &[Rgb]) -> Vec<Rgb> {
+    use material_colors::hct::Hct;
+    use material_colors::quantize::{Quantizer as _, QuantizerCelebi};
+    const MOST: usize = 5;
+    // Darker than this, no one sees a colour.
+    const BLACK: f64 = 12.;
+    // Skin and beige are muted, but they are colours.
+    const GREY: f64 = 10.;
+    // Closer than this, two shades are one colour.
+    const ALIKE: f64 = 22.;
+    /// Shades that are one colour, shown by the strongest of them.
+    struct Group {
+        colour: Rgb,
+        /// Where it sits: across the colour wheel, and how light it is.
+        place: [f64; 3],
+        chroma: f64,
+        /// How much of the picture it fills, 0..=1.
+        share: f64,
+    }
+    impl Group {
+        /// What catches the eye: a lot of the picture, or vivid.
+        fn weight(&self) -> f64 {
+            self.share * (self.chroma + 6.)
+        }
+        fn apart(&self, other: &Group) -> f64 {
+            self.place.iter().zip(other.place).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
+        }
+        fn is_grey(&self) -> bool {
+            self.chroma < GREY
+        }
+    }
+    let mut shades: Vec<Group> = QuantizerCelebi::quantize(pixels, 128)
+        .color_to_count
+        .into_iter()
+        .filter_map(|(colour, count)| {
+            let hct = Hct::new(colour);
+            let (hue, chroma, tone) = (hct.get_hue().to_radians(), hct.get_chroma(), hct.get_tone());
+            // Lighter or darker makes less of a difference than another hue.
+            let place = [chroma * hue.cos(), chroma * hue.sin(), tone * 0.7];
+            (tone >= BLACK).then(|| Group { colour, place, chroma, share: count as f64 / pixels.len() as f64 })
+        })
+        .collect();
+    shades.sort_by(|a, b| b.weight().total_cmp(&a.weight()));
+    let mut groups: Vec<Group> = Vec::new();
+    for shade in shades {
+        let nearest = groups
+            .iter_mut()
+            // A grey must not swallow the muted colours next to it.
+            .filter(|g| g.is_grey() == shade.is_grey())
+            .min_by(|a, b| a.apart(&shade).total_cmp(&b.apart(&shade)));
+        match nearest {
+            Some(group) if group.apart(&shade) < ALIKE => group.share += shade.share,
+            _ => groups.push(shade),
+        }
+    }
+    // Stray pixels are noise; a vivid detail shows sooner than a dull one.
+    // On an almost black cover, a little lettering is all there is.
+    groups.sort_by(|a, b| b.weight().total_cmp(&a.weight()));
+    let counts = |g: &Group| g.share >= if g.chroma >= 30. { 0.01 } else { 0.03 };
+    if groups.iter().any(counts) {
+        groups.retain(counts);
+    } else {
+        groups.truncate(1);
+    }
+    let (mut greys, mut groups): (Vec<Group>, Vec<Group>) = groups.into_iter().partition(Group::is_grey);
+    greys.sort_by(|a, b| b.share.total_cmp(&a.share));
+    greys.truncate(match groups.len() {
+        0 => MOST,
+        1 => 1,
+        _ => 0,
+    });
+    // The strongest first, then whichever adds most to those already picked:
+    // a third red matters less than the only blue.
+    let mut top: Vec<Group> = Vec::new();
+    while top.len() < MOST && !groups.is_empty() {
+        let adds = |g: &Group| {
+            let nearest = top.iter().map(|t| t.apart(g)).fold(60., f64::min);
+            g.weight() * nearest
+        };
+        let best = (0..groups.len()).max_by(|&a, &b| adds(&groups[a]).total_cmp(&adds(&groups[b])));
+        top.extend(best.map(|i| groups.swap_remove(i)));
+    }
+    let found: Vec<Rgb> = top.into_iter().chain(greys).map(|g| g.colour).collect();
+    if found.is_empty() { vec![Rgb::new(128, 128, 128)] } else { found }
+}
+
+/// What the visualiser flows through when there is no cover to take colours
+/// from: the theme's colour and its neighbours on the colour wheel.
+pub fn theme_colours(primary: Hsla) -> Vec<Rgb> {
+    [-50. / 360., 0., 50. / 360.].map(|turn| to_rgb(Hsla { h: (primary.h + turn).rem_euclid(1.), ..primary })).to_vec()
+}
+
+fn to_rgb(colour: Hsla) -> Rgb {
+    let c = Rgba::from(colour);
+    let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    Rgb::new(channel(c.r), channel(c.g), channel(c.b))
+}
+
+/// A loop of colours that passes through each of `colours` and comes back to
+/// the first. Neighbours blend straight into each other, so nothing shows that
+/// isn't in `colours`. Dark ones are lightened to show on a dark theme, and
+/// light ones darkened on a light theme.
+pub fn flow_through(colours: &[Rgb], dark: bool) -> Vec<Hsla> {
+    use material_colors::color::Lab;
+    use material_colors::hct::Hct;
+    const STEPS: usize = 256;
+    let (darkest, lightest) = if dark { (56., 92.) } else { (28., 55.) };
+    let mut stops: Vec<Hct> = colours
+        .iter()
+        .map(|c| Hct::new(*c))
+        .map(|c| Hct::from(c.get_hue(), c.get_chroma(), c.get_tone().clamp(darkest, lightest)))
+        .collect();
+    // Around the colour wheel, so that each blends into a near one.
+    stops.sort_by(|a, b| a.get_hue().total_cmp(&b.get_hue()));
+    if let [only] = stops[..] {
+        // One colour moves between a darker and a lighter shade of itself.
+        let away = if only.get_tone() > (darkest + lightest) / 2. { -24. } else { 24. };
+        stops.push(Hct::from(only.get_hue(), only.get_chroma(), only.get_tone() + away));
+    }
+    let stops: Vec<Lab> = stops.into_iter().map(|c| Lab::from(Rgb::from(c))).collect();
+    if stops.is_empty() {
+        return Vec::new();
+    }
+    (0..STEPS)
+        .map(|i| {
+            let place = i as f64 / STEPS as f64 * stops.len() as f64;
+            let (a, b) = (stops[place as usize], stops[(place as usize + 1) % stops.len()]);
+            // Lingers on each colour and passes quickly between them.
+            let t = place.fract();
+            let t = t * t * (3. - 2. * t);
+            let mix = |a: f64, b: f64| a + (b - a) * t;
+            rgb(hex(Rgb::from(Lab { l: mix(a.l, b.l), a: mix(a.a, b.a), b: mix(a.b, b.b) }))).into()
+        })
+        .collect()
+}
+
+/// The visualiser's colours. New ones fade in over the old.
+pub struct Flow {
+    from: Vec<Hsla>,
+    to: Vec<Hsla>,
+    shown: Rc<[Hsla]>,
+    /// How much of the fade is done, 0..=1.
+    done: f32,
+}
+
+impl Default for Flow {
+    fn default() -> Self {
+        Self { from: Vec::new(), to: Vec::new(), shown: Rc::from([]), done: 1. }
+    }
+}
+
+impl Flow {
+    /// Change to `colours`, which are as many as before.
+    pub fn aim(&mut self, colours: Vec<Hsla>) {
+        if self.shown.is_empty() {
+            self.shown = colours.clone().into();
+        } else {
+            self.done = 0.;
+        }
+        self.from = self.shown.to_vec();
+        self.to = colours;
+    }
+
+    /// Move the fade on by `passed`.
+    pub fn step(&mut self, passed: std::time::Duration) {
+        const TAKES: f32 = 1.2;
+        if self.done >= 1. {
+            return;
+        }
+        self.done = (self.done + passed.as_secs_f32() / TAKES).min(1.);
+        let t = self.done * self.done * (3. - 2. * self.done);
+        self.shown = self.from.iter().zip(&self.to).map(|(a, b)| between(*a, *b, t)).collect();
+    }
+
+    pub fn shown(&self) -> &Rc<[Hsla]> {
+        &self.shown
+    }
+}
+
+/// The colour `t` (0..=1) of the way from `a` to `b`.
+fn between(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b) = (Rgba::from(a), Rgba::from(b));
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    Rgba { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b), a: mix(a.a, b.a) }.into()
+}
+
+/// The colour `at` turns along `colours`, which join up end to end.
+pub fn colour_along(colours: &[Hsla], at: f32) -> Hsla {
+    let place = at.rem_euclid(1.) * colours.len() as f32;
+    let step = place as usize;
+    between(colours[step % colours.len()], colours[(step + 1) % colours.len()], place.fract())
 }
 
 fn hex(c: Rgb) -> u32 {
@@ -285,8 +480,9 @@ pub fn apply_mode(choice: ThemeChoice, window: Option<&Window>, cx: &mut App) {
     Theme::change(mode, None, cx);
 }
 
-/// The colour of an image file to build a theme from, as 0xRRGGBB. Blocking.
-pub fn source_from_image(path: &Path) -> Option<u32> {
+/// The colour of an image file to build a theme from, as 0xRRGGBB, and the
+/// image's main colours. Blocking.
+pub fn colours_from_image(path: &Path) -> Option<(u32, Vec<Rgb>)> {
     let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let pixels: Vec<Rgb> = image
         .resize(128, 128, image::imageops::FilterType::Nearest)
@@ -294,7 +490,7 @@ pub fn source_from_image(path: &Path) -> Option<u32> {
         .pixels()
         .map(|p| Rgb::new(p.0[0], p.0[1], p.0[2]))
         .collect();
-    source_from_pixels(&pixels).map(hex)
+    Some((hex(source_from_pixels(&pixels)?), top_colours(&pixels)))
 }
 
 /// The usual pick is the colour that fills much of the picture. A cover
@@ -367,5 +563,167 @@ mod source_tests {
         // Whatever a plain grey cover gets, three red pixels don't make it red.
         let hue = Hct::new(source_from_pixels(&pixels).unwrap()).get_hue();
         assert!((40.0..340.).contains(&hue), "hue {hue}");
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    // Not `super::*`: that brings in GPUI's own `test` attribute.
+    use super::{Flow, Hsla, Rgb, Rgba, colour_along, flow_through, rgb, theme_colours, top_colours};
+    use material_colors::hct::Hct;
+
+    const CYAN: u32 = 0x18A8D8;
+    const BROWN: u32 = 0x8A4B32;
+    const RED: u32 = 0xD02030;
+
+    /// A picture made of so many pixels of each colour.
+    fn picture(parts: &[(u32, usize)]) -> Vec<Rgb> {
+        parts.iter().flat_map(|&(colour, count)| vec![Rgb::from_u32(colour); count]).collect()
+    }
+
+    fn hct(colour: Hsla) -> Hct {
+        let c = Rgba::from(colour);
+        Hct::new(Rgb::new((c.r * 255.).round() as u8, (c.g * 255.).round() as u8, (c.b * 255.).round() as u8))
+    }
+
+    /// Whether two hues are within `degrees` of each other.
+    fn near(a: f64, b: f64, degrees: f64) -> bool {
+        let apart = (a - b).rem_euclid(360.);
+        apart.min(360. - apart) <= degrees
+    }
+
+    fn hue(colour: u32) -> f64 {
+        Hct::new(Rgb::from_u32(colour)).get_hue()
+    }
+
+    /// How far apart two colours are, 0..=1, in the channel that differs most.
+    fn apart(a: Hsla, b: Hsla) -> f32 {
+        let (a, b) = (Rgba::from(a), Rgba::from(b));
+        (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs())
+    }
+
+    #[test]
+    fn finds_the_main_colours_of_a_cover() {
+        let top = top_colours(&picture(&[(0x050508, 6000), (CYAN, 2500), (BROWN, 1200), (RED, 600)]));
+        for colour in [CYAN, BROWN, RED] {
+            assert!(top.iter().any(|c| near(Hct::new(*c).get_hue(), hue(colour), 12.)), "{colour:06x} missing from {top:?}");
+        }
+        assert_eq!(top.len(), 3, "black can't be seen, so it isn't one of them: {top:?}");
+    }
+
+    #[test]
+    fn shades_of_one_colour_count_once() {
+        let top = top_colours(&picture(&[(0x18A8D8, 3000), (0x149CCB, 2000), (0x22B2E0, 2000), (RED, 1500)]));
+        assert_eq!(top.len(), 2, "{top:?}");
+    }
+
+    #[test]
+    fn muted_browns_and_skin_tones_count_beside_a_vivid_colour() {
+        // Shades from a drawn cover: two girls with brown hair and beige vests
+        // before a cyan glow. Most of it is muted, and much is black or white.
+        let top = top_colours(&picture(&[
+            (0xEAC7BB, 480), (0xD7C3BC, 470), (0xE9CBC1, 470), (0x050202, 1400), (0xEBEBEC, 700), (0x7A7280, 230),
+            (0xA57461, 310), (0xBD7C75, 280), (0x76473D, 140), (0x9F8B87, 160), (0x199ECB, 400), (0xB1C2CF, 210),
+        ]));
+        let tones: Vec<Hct> = top.iter().map(|c| Hct::new(*c)).collect();
+        assert!(tones.iter().any(|c| near(c.get_hue(), hue(0x199ECB), 10.)), "the glow: {top:?}");
+        assert!(tones.iter().any(|c| near(c.get_hue(), 35., 15.) && c.get_chroma() > 18.), "the hair: {top:?}");
+        assert!(tones.iter().any(|c| near(c.get_hue(), 40., 10.) && c.get_tone() > 75.), "the skin: {top:?}");
+    }
+
+    #[test]
+    fn a_few_stray_pixels_are_not_a_main_colour() {
+        let top = top_colours(&picture(&[(CYAN, 9990), (RED, 10)]));
+        assert_eq!(top.len(), 1, "{top:?}");
+    }
+
+    #[test]
+    fn an_almost_black_cover_still_has_a_colour() {
+        // White lettering, too little of it to count beside other colours.
+        let top = top_colours(&picture(&[(0x030305, 9900), (0xE8E8EA, 100)]));
+        assert_eq!(top.len(), 1, "{top:?}");
+        assert!(Hct::new(top[0]).get_tone() > 80., "{top:?}");
+        // And nothing but black is shown in greys, not in colours of its own.
+        let top = top_colours(&picture(&[(0x030303, 10000)]));
+        assert!(!top.is_empty());
+        assert!(flow_through(&top, true).iter().all(|c| hct(*c).get_chroma() < 6.));
+    }
+
+    #[test]
+    fn only_the_covers_own_colours_flow() {
+        let colours = flow_through(&[Rgb::from_u32(CYAN), Rgb::from_u32(BROWN)], true);
+        for colour in &colours {
+            let shown = hct(*colour);
+            // Between two colours the blend may pass through a dull grey, never through a third colour.
+            let own = [CYAN, BROWN].iter().any(|c| near(shown.get_hue(), hue(*c), 30.));
+            assert!(own || shown.get_chroma() < 22., "{:?} is not on the cover", Rgba::from(*colour));
+        }
+        for own in [CYAN, BROWN] {
+            assert!(colours.iter().any(|c| near(hct(*c).get_hue(), hue(own), 8.)), "{own:06x} is never shown");
+        }
+    }
+
+    #[test]
+    fn dark_and_light_colours_stay_visible() {
+        let cover = [Rgb::from_u32(0x102A60), Rgb::from_u32(0xF4F0C0), Rgb::from_u32(0x400808)];
+        assert!(flow_through(&cover, true).iter().all(|c| hct(*c).get_tone() > 45.), "on a dark theme");
+        assert!(flow_through(&cover, false).iter().all(|c| hct(*c).get_tone() < 62.), "on a light theme");
+    }
+
+    #[test]
+    fn one_colour_still_moves() {
+        let colours = flow_through(&[Rgb::from_u32(CYAN)], true);
+        let most = colours.iter().map(|c| apart(*c, colours[0])).fold(0f32, f32::max);
+        assert!(most > 0.12, "only {most}");
+        assert!(colours.iter().all(|c| near(hct(*c).get_hue(), hue(CYAN), 15.)));
+    }
+
+    #[test]
+    fn the_flow_has_no_seam() {
+        for cover in [vec![CYAN, BROWN, RED], vec![0xFFFFFF, 0xD00000], vec![CYAN]] {
+            let cover: Vec<Rgb> = cover.into_iter().map(Rgb::from_u32).collect();
+            let colours = flow_through(&cover, true);
+            for (i, colour) in colours.iter().enumerate() {
+                assert!(apart(*colour, colours[(i + 1) % colours.len()]) < 0.04, "{cover:?}: a jump after {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_black_and_white_cover_flows_in_greys() {
+        let top = top_colours(&picture(&[(0x080808, 5000), (0xF0F0F0, 3000), (0x808080, 2000)]));
+        assert!(!top.is_empty());
+        assert!(flow_through(&top, true).iter().all(|c| hct(*c).get_chroma() < 6.));
+    }
+
+    #[test]
+    fn a_grey_theme_without_a_cover_stays_grey() {
+        assert!(flow_through(&theme_colours(rgb(0xC6C6C6).into()), true).iter().all(|c| hct(*c).get_chroma() < 6.));
+    }
+
+    #[test]
+    fn a_new_cover_fades_in() {
+        use std::time::Duration;
+        let (first, second): (Hsla, Hsla) = (rgb(0xFF0000).into(), rgb(0x0000FF).into());
+        let mut flow = Flow::default();
+        flow.aim(vec![first; 4]);
+        flow.step(Duration::ZERO);
+        assert!(apart(flow.shown()[0], first) < 0.01, "nothing to fade from yet");
+        flow.aim(vec![second; 4]);
+        flow.step(Duration::from_millis(16));
+        assert!(apart(flow.shown()[0], first) < 0.2, "it starts from the old colours");
+        flow.step(Duration::from_secs(5));
+        assert!(apart(flow.shown()[0], second) < 0.01, "and arrives at the new ones");
+    }
+
+    #[test]
+    fn colours_blend_between_steps_and_wrap_around() {
+        let (red, blue): (Hsla, Hsla) = (rgb(0xFF0000).into(), rgb(0x0000FF).into());
+        let colours = [red, blue];
+        assert!(apart(colour_along(&colours, 0.), red) < 0.01);
+        assert!(apart(colour_along(&colours, 0.5), blue) < 0.01);
+        assert!(apart(colour_along(&colours, 0.25), rgb(0x800080).into()) < 0.01, "half way there");
+        assert!(apart(colour_along(&colours, 0.75), rgb(0x800080).into()) < 0.01, "and half way back");
+        assert!(apart(colour_along(&colours, 3.5), blue) < 0.01, "after several turns");
     }
 }

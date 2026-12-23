@@ -210,6 +210,9 @@ pub struct Settings {
     pub visual_lyrics: bool,
     /// In the visualiser: show the English translation under the lyric line.
     pub visual_translation: bool,
+    /// Draw the Line, Ring and Spokes visualisers in colours that flow along
+    /// them. Off: in the theme's one colour.
+    pub visual_gradient: bool,
     pub lyrics_size: LyricsSize,
     /// Show a Latin-script reading under Chinese, Japanese and Korean lyrics.
     pub romanize_lyrics: bool,
@@ -242,6 +245,7 @@ impl Default for Settings {
             visual_logo: true,
             visual_lyrics: true,
             visual_translation: false,
+            visual_gradient: true,
             lyrics_size: LyricsSize::Medium,
             romanize_lyrics: true,
             furigana: true,
@@ -407,6 +411,15 @@ mod tests {
         assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
         let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn the_visualiser_is_multicoloured_until_turned_off() {
+        let before: Settings = serde_json::from_str(r#"{"visualizer":"ring"}"#).unwrap();
+        assert!(before.visual_gradient, "settings saved before this choice existed");
+        let off = Settings { visual_gradient: false, ..Settings::default() };
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!read.visual_gradient);
     }
 
     #[test]

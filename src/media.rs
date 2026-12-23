@@ -3,7 +3,7 @@
 //! Now Playing on macOS, and the system media controls on Windows, which are
 //! tied to the app's window and so need its handle.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ pub use souvlaki::{MediaControlEvent as Event, SeekDirection};
 
 pub struct Media {
     controls: MediaControls,
+    told: Option<Details>,
     events: Receiver<MediaControlEvent>,
 }
 
@@ -45,7 +46,7 @@ impl Media {
             })
             .inspect_err(|e| log::warn!("media controls: {e:?}"))
             .ok()?;
-        Some(Self { controls, events })
+        Some(Self { controls, told: None, events })
     }
 
     /// Commands received since the last call.
@@ -53,7 +54,19 @@ impl Media {
         self.events.try_iter().collect()
     }
 
+    /// Announce the current track. Does nothing when the system was already
+    /// told: desktops load the cover again for every announcement.
     pub fn set_track(&mut self, title: &str, artist: &str, album: &str, secs: u32, cover: Option<&Path>) {
+        let details = Details {
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            secs,
+            cover: cover.map(Path::to_path_buf),
+        };
+        if !is_news(&mut self.told, details) {
+            return;
+        }
         let cover_url = cover.map(|path| format!("file://{}", path.display()));
         let metadata = MediaMetadata {
             title: Some(title),
@@ -86,5 +99,48 @@ impl Media {
         let _ = self.controls.set_volume(volume as f64);
         #[cfg(not(target_os = "linux"))]
         let _ = volume;
+    }
+}
+
+/// The track details the system was last told.
+#[derive(Clone, Debug, PartialEq)]
+struct Details {
+    title: String,
+    artist: String,
+    album: String,
+    secs: u32,
+    cover: Option<PathBuf>,
+}
+
+/// Remember `now` as what the system was told. True when it is news.
+fn is_news(told: &mut Option<Details>, now: Details) -> bool {
+    if told.as_ref() == Some(&now) {
+        return false;
+    }
+    *told = Some(now);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_track_is_announced_once() {
+        let song = |title: &str, cover: Option<&str>| Details {
+            title: title.into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            secs: 200,
+            cover: cover.map(PathBuf::from),
+        };
+        let mut told = None;
+        assert!(is_news(&mut told, song("One", None)));
+        assert!(!is_news(&mut told, song("One", None)), "the same track again is not news");
+        // A cover that is found while the track plays still has to get through.
+        assert!(is_news(&mut told, song("One", Some("/covers/one"))));
+        assert!(!is_news(&mut told, song("One", Some("/covers/one"))));
+        assert!(is_news(&mut told, song("Two", None)));
+        assert!(is_news(&mut told, song("One", Some("/covers/one"))), "going back is a change too");
     }
 }

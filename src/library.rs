@@ -475,6 +475,11 @@ pub fn current_lyric(lines: &[LyricLine], position: f32) -> Option<usize> {
     lines.iter().rposition(|l| l.at.is_some_and(|at| at <= position))
 }
 
+/// When the first line after `position` starts, for timed lyrics.
+pub fn next_lyric_at(lines: &[LyricLine], position: f32) -> Option<f32> {
+    lines.iter().filter_map(|l| l.at).find(|at| *at > position)
+}
+
 pub fn format_time(secs: u32) -> String {
     if secs >= 3600 {
         format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
@@ -495,6 +500,18 @@ pub fn hue_of(name: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_when_the_next_line_starts() {
+        let line = |at| LyricLine { at, text: String::new() };
+        let lines = [line(Some(2.)), line(Some(5.)), line(None), line(Some(9.))];
+        assert_eq!(next_lyric_at(&lines, 0.), Some(2.));
+        // On a line's own start, that line is already the current one.
+        assert_eq!(next_lyric_at(&lines, 2.), Some(5.));
+        assert_eq!(next_lyric_at(&lines, 6.), Some(9.), "lines without a time are skipped");
+        assert_eq!(next_lyric_at(&lines, 9.), None);
+        assert_eq!(next_lyric_at(&[line(None)], 0.), None);
+    }
 
     fn track(artist: &str, album: &str, n: u32, title: &str, added: i64) -> Track {
         Track {

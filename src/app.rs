@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::switch::Switch;
@@ -17,19 +18,21 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, v_flex,
+    Disableable as _, Icon, IconName, InteractiveElementExt as _, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::config::{self, Collections, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
-use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric, format_time, hue_of, parse_lyrics};
+use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric, format_time, hue_of, next_lyric_at, parse_lyrics};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
 use crate::sources::{self, ServerKind};
 
 const ROW: Pixels = px(56.);
+/// Width of the navigation rail.
+const RAIL: Pixels = px(88.);
 
 actions!(
     symphh,
@@ -476,6 +479,14 @@ pub struct Shell {
     visual_frame: std::time::Instant,
     /// How far the circular visualisers have turned, in radians.
     visual_turn: f32,
+    /// The main colours of the playing track's cover, and the loop the
+    /// visualiser flows through. `flow_key` is what that was last made from:
+    /// the colours, and whether the theme is dark.
+    cover_colours: Vec<material::Rgb>,
+    flow: material::Flow,
+    flow_key: Option<(Vec<material::Rgb>, bool)>,
+    /// How far the colours have moved along, in turns.
+    visual_drift: f32,
     /// Held while the visualiser shows music playing: keeps the screen from
     /// dimming or sleeping, as a video player does. Dropping it lets go.
     awake: Option<keepawake::KeepAwake>,
@@ -507,6 +518,10 @@ pub struct Shell {
     /// counter that restarts the enter/leave animations when that flips.
     was_immersive: bool,
     mode_epoch: usize,
+    /// When that last flipped, and whether to animate it: not when coming
+    /// back from the visualiser, which only covered the page.
+    mode_since: std::time::Instant,
+    mode_animates: bool,
     /// Bumped per library rebuild so an older online cover lookup stops.
     cover_epoch: u64,
     /// Volume to return to when unmuting.
@@ -520,12 +535,24 @@ pub struct Shell {
     pill_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Clock for the seek bar's wave animation.
     started_at: std::time::Instant,
+    /// The two seek bars and the large parts of the window, each a view
+    /// of its own: a seek bar moves with every frame, and the parts it
+    /// doesn't touch are then reused instead of being built again.
+    page_seek: Entity<SeekBar>,
+    bar_seek: Entity<SeekBar>,
+    rail_pane: Entity<Pane>,
+    page_pane: Entity<Pane>,
+    side_pane: Entity<Pane>,
     /// Where the now-playing page's seek bar was last painted.
     page_seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The same, for the seek bar in the bottom bar.
     bar_seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Position (0..1) under the pointer while a seek bar is being dragged.
     scrub: Option<f32>,
+    /// How far the page is scrolled, and Home's row of albums. Kept here, not
+    /// in the page, so they survive the visualiser covering it.
+    page_scroll: ScrollHandle,
+    recent_scroll: ScrollHandle,
     albums_scroll: UniformListScrollHandle,
     artists_scroll: UniformListScrollHandle,
     results_scroll: UniformListScrollHandle,
@@ -716,6 +743,10 @@ impl Shell {
             analyzer: crate::visualizer::Analyzer::new(48),
             visual_frame: std::time::Instant::now(),
             visual_turn: 0.,
+            cover_colours: Vec::new(),
+            flow: material::Flow::default(),
+            flow_key: None,
+            visual_drift: 0.,
             awake: None,
             awake_unavailable: false,
             lyrics: Lyrics::Unloaded,
@@ -732,6 +763,8 @@ impl Shell {
             show_shortcuts: false,
             was_immersive: false,
             mode_epoch: 0,
+            mode_since: std::time::Instant::now(),
+            mode_animates: false,
             cover_epoch: 0,
             muted: None,
             update: UpdateState::Idle,
@@ -739,9 +772,16 @@ impl Shell {
             open_pill: None,
             pill_bounds: Rc::new(Cell::new(Bounds::default())),
             started_at: std::time::Instant::now(),
+            page_seek: SeekBar::new(SeekPlace::Page, cx),
+            bar_seek: SeekBar::new(SeekPlace::Bar, cx),
+            rail_pane: Pane::new(Part::Rail, cx),
+            page_pane: Pane::new(Part::Page, cx),
+            side_pane: Pane::new(Part::Side, cx),
             page_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             bar_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             scrub: None,
+            page_scroll: ScrollHandle::new(),
+            recent_scroll: ScrollHandle::new(),
             albums_scroll: UniformListScrollHandle::new(),
             artists_scroll: UniformListScrollHandle::new(),
             results_scroll: UniformListScrollHandle::new(),
@@ -1240,8 +1280,23 @@ impl Shell {
         }
     }
 
+    /// How long until the Lyrics panel has something new to show by itself:
+    /// the next line, or following again after a scroll by hand.
+    fn lyrics_wait(&self) -> Option<Duration> {
+        let Lyrics::Ready(lines) = &self.lyrics else { return None };
+        if self.settings.player_panel != PlayerPanel::Lyrics || !self.playing || self.loading {
+            return None;
+        }
+        let position = self.exact_position();
+        let line = next_lyric_at(lines, position)
+            .map(|at| Duration::from_secs_f32((at - position) / self.settings.playback.speed.max(0.25)));
+        let hold = self.lyric_hold.map(|until| until.saturating_duration_since(std::time::Instant::now()));
+        // The player's position moves in small steps, so don't ask again too soon.
+        line.into_iter().chain(hold).min().map(|wait| wait.max(Duration::from_millis(5)))
+    }
+
     /// Keep the sung line of timed lyrics in the middle of the view, gliding
-    /// to it. Called every render while the Lyrics panel shows.
+    /// to it. Called whenever the Lyrics panel is drawn.
     fn follow_lyrics(&mut self, window: &mut Window) {
         let Lyrics::Ready(lines) = &self.lyrics else { return };
         if let Some(until) = self.lyric_hold {
@@ -1266,6 +1321,8 @@ impl Shell {
                     let target = -centred.clamp(px(0.), handle.max_offset().y.max(px(0.)));
                     self.lyric_target = Some(f32::from(target));
                     self.lyric_line = now;
+                } else {
+                    window.request_animation_frame();
                 }
             } else {
                 self.lyric_line = None;
@@ -1404,14 +1461,17 @@ impl Shell {
         .detach();
     }
 
-    /// Match the colour scheme to the playing track's cover, if that is on.
+    /// Match the colour scheme to the playing track's cover, if that is on,
+    /// and take the cover's main colours for the visualiser either way.
     fn update_scheme(&mut self, cx: &mut Context<Self>) {
-        let cover = if self.settings.cover_color { self.current().and_then(|t| t.cover.clone()) } else { None };
-        let choice = self.settings.theme;
+        let cover = self.current().and_then(|t| t.cover.clone());
+        if cover.is_none() || !self.settings.cover_color {
+            material::set_source(self.settings.palette, self.settings.color_style, self.settings.theme, None, cx);
+            cx.notify();
+        }
         let Some(path) = cover else {
             self.scheme_cover = None;
-            material::set_source(self.settings.palette, self.settings.color_style, choice, None, cx);
-            cx.notify();
+            self.cover_colours.clear();
             return;
         };
         if self.scheme_cover.as_ref() == Some(&path) {
@@ -1420,16 +1480,19 @@ impl Shell {
         self.scheme_cover = Some(path.clone());
         let task = cx.background_executor().spawn({
             let path = path.clone();
-            async move { material::source_from_image(&path) }
+            async move { material::colours_from_image(&path) }
         });
         cx.spawn(async move |this, cx| {
-            let source = task.await;
+            let found = task.await;
             this.update(cx, |this, cx| {
                 // Skip if another track's cover took over meanwhile.
                 if this.scheme_cover.as_ref() == Some(&path) {
                     let settings = this.settings.clone();
-                    let source = source.unwrap_or(settings.palette);
-                    material::set_source(source, settings.color_style, settings.theme, None, cx);
+                    let (source, colours) = found.unwrap_or((settings.palette, Vec::new()));
+                    this.cover_colours = colours;
+                    if settings.cover_color {
+                        material::set_source(source, settings.color_style, settings.theme, None, cx);
+                    }
                     cx.notify();
                 }
             })
@@ -2584,6 +2647,9 @@ impl Shell {
             return;
         }
         self.visualizer_open = true;
+        self.mode_animates = false;
+        // What it covers isn't drawn, so the keyboard can't stay with it.
+        self.focus.focus(window, cx);
         self.show_visual_controls(cx);
         if !window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -2594,7 +2660,7 @@ impl Shell {
     /// How long the visualiser's controls stay up without the pointer on them.
     const VISUAL_CONTROLS: Duration = Duration::from_secs(3);
 
-    /// Show the visualiser's bottom controls, and hide them again after a while.
+    /// Show the visualiser's controls, and hide them again after a while.
     fn show_visual_controls(&mut self, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         // Already freshly shown: nothing to do (pointer moves arrive in bursts).
@@ -2864,13 +2930,17 @@ impl Shell {
         if self.elapsed != self.media_second {
             self.publish_media();
         }
-        cx.notify();
+        // Only the seek bar and the time beside it have changed.
+        self.bar_seek.update(cx, |_, cx| cx.notify());
+        self.page_seek.update(cx, |_, cx| cx.notify());
     }
 
     // ---- Chrome --------------------------------------------------------
 
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
+        self.page_scroll.set_offset(point(px(0.), px(0.)));
+        self.recent_scroll.set_offset(point(px(0.), px(0.)));
         self.confirm_remove = None;
         self.confirm_delete = None;
         self.naming_playlist = false;
@@ -2944,7 +3014,7 @@ impl Shell {
     fn nav_rail(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let searching = !self.search.read(cx).value().trim().is_empty();
         let current = self.view.tab();
-        v_flex().w(px(88.)).h_full().flex_none().items_center().pt_3().gap_4().children(Tab::ALL.into_iter().map(
+        v_flex().w(RAIL).h_full().flex_none().items_center().pt_3().gap_4().children(Tab::ALL.into_iter().map(
             |tab| {
                 let selected = Some(tab) == current && !searching;
                 let fg = if selected { p.on_secondary_container } else { p.on_surface_variant };
@@ -3008,6 +3078,20 @@ impl Shell {
     }
 
     // ---- Pages ---------------------------------------------------------
+
+    /// Whether the page can be reused until the shell says something changed.
+    /// Text fields and sliders change without it, and the now-playing page
+    /// holds a seek bar, so pages with those are built with every frame.
+    fn page_keeps(&self, cx: &App) -> bool {
+        if !self.search.read(cx).value().trim().is_empty() {
+            return true;
+        }
+        match self.view {
+            View::Settings | View::Sources | View::Player => false,
+            View::Playlists => !self.naming_playlist,
+            _ => true,
+        }
+    }
 
     fn page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let query = self.search.read(cx).value().trim().to_string();
@@ -3078,8 +3162,8 @@ impl Shell {
     ) -> impl IntoElement {
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
         let moving = self.playing && !self.loading && self.scrub.is_none();
-        // While playing, read the exact position every frame so the bar glides
-        // instead of stepping twice a second.
+        // While playing, read the exact position so the bar glides instead of
+        // stepping twice a second.
         let position = match &self.player {
             Some(player) if moving => player.position().as_secs_f32(),
             _ => self.elapsed as f32,
@@ -3089,7 +3173,8 @@ impl Shell {
             None if secs > 0 => (position / secs as f32).clamp(0., 1.),
             None => 0.,
         };
-        let amplitude = if moving && self.settings.wavy_seek { 3.5 } else { 0. };
+        let wavy = self.settings.wavy_seek;
+        let amplitude = if moving && wavy { 3.5 } else { 0. };
         // The wave travels left to right, one wavelength about every 1.4 seconds.
         let travel = self.started_at.elapsed().as_secs_f32() / 1.4 * std::f32::consts::TAU;
         let (cell, down, drag) = (cell.clone(), cell.clone(), cell.clone());
@@ -3142,8 +3227,9 @@ impl Shell {
                             );
                             window.paint_quad(fill(rest, p.secondary_container).corner_radii(px(2.)));
                         }
-                        // Keep drawing frames only while there is motion to show.
-                        if moving {
+                        // The wave moves with every frame; a plain bar is
+                        // drawn again by `SeekBar` once it has moved.
+                        if moving && wavy {
                             window.request_animation_frame();
                         }
                     },
@@ -3183,7 +3269,7 @@ impl Shell {
                 .icon(Icon::new(icon))
                 .tooltip(tip)
         };
-        let seek = self.wavy_seek("page-seek", &self.page_seek_bounds, p, cx).into_any_element();
+        let seek = self.page_seek.clone();
 
         let header = h_flex()
             .flex_none()
@@ -3426,15 +3512,50 @@ impl Shell {
                             })),
                     ),
             )
-            .child(extras)
-            // Entering the page, the player rises from where the bottom bar was.
-            .with_animation(
-                ("player-rise", epoch),
-                Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
-                |player, t| player.opacity(t).pt(px((1. - t) * 120.)),
-            );
+            .child(extras);
+        // Entering the page, the player rises from where the bottom bar was.
+        let player = if self.mode_animates {
+            player
+                .with_animation(
+                    ("player-rise", epoch),
+                    Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
+                    |player, t| player.opacity(t).pt(px((1. - t) * 120.)),
+                )
+                .into_any_element()
+        } else {
+            player.into_any_element()
+        };
+        let beside = matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics).then(|| {
+            let side = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.side_pane.clone().cached(StyleRefinement::default().size_full()));
+            if self.mode_animates {
+                side.with_animation(
+                    ("panel-fade", epoch),
+                    Animation::new(Duration::from_millis(320)).with_easing(ease_in_out),
+                    |side, t| side.opacity(t),
+                )
+                .into_any_element()
+            } else {
+                side.into_any_element()
+            }
+        });
 
-        let side_panel = match panel {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .child(header)
+            .child(h_flex().flex_1().min_h_0().w_full().min_w_0().child(player).children(beside))
+            .into_any_element()
+    }
+
+    /// The queue or the lyrics, beside the player on the now-playing page.
+    fn side_panel(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        match self.settings.player_panel {
             PlayerPanel::None => None,
             // Older settings may still say Visual; the visualiser is now its own view.
             PlayerPanel::Visual => None,
@@ -3691,22 +3812,7 @@ impl Shell {
                 });
                 Some(panel_frame("Lyrics", detail.to_string(), actions, p).child(body))
             }
-        };
-
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .min_w_0()
-            .child(header)
-            .child(h_flex().flex_1().min_h_0().w_full().min_w_0().child(player).children(side_panel.map(|panel| {
-                panel.with_animation(
-                    ("panel-fade", epoch),
-                    Animation::new(Duration::from_millis(320)).with_easing(ease_in_out),
-                    |panel, t| panel.opacity(t),
-                )
-            })))
-            .into_any_element()
+        }
     }
 
     fn queue_row(&self, n: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -4016,6 +4122,11 @@ impl Shell {
                 let bass = levels.iter().take(8).sum::<f32>() / 8.;
                 let radius = w.min(h) * 0.24 * (1. + 0.09 * bass);
                 let turn = self.visual_turn;
+                let ink = if self.settings.visual_gradient && has_flow(style) {
+                    Ink::Flow { colours: self.flow.shown().clone(), drift: self.visual_drift }
+                } else {
+                    Ink::Single(p.primary)
+                };
                 div()
                     .relative()
                     .size_full()
@@ -4023,7 +4134,7 @@ impl Shell {
                         canvas(
                             |_, _, _| (),
                             move |bounds, _, window, _| {
-                                paint_visualizer(style, &levels, bounds, radius, turn, p, window);
+                                paint_visualizer(style, &levels, bounds, radius, turn, &ink, p, window);
                                 if moving {
                                     window.request_animation_frame();
                                 }
@@ -4041,6 +4152,115 @@ impl Shell {
                     .into_any_element()
             }
         };
+
+        // The switches stand in the margin on the right, clear of the drawing.
+        // Like the strip below, the edge listens for the pointer all the time.
+        let switches = (controls > 0.).then(|| {
+            v_flex()
+                .gap_1()
+                .opacity(controls)
+                .child(
+                    icon_button("visual-colours", Lucide::Palette, "Flowing colours")
+                        .selected(self.settings.visual_gradient)
+                        .disabled(!has_flow(style))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.visual_gradient = !this.settings.visual_gradient;
+                            this.save_settings();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button("visual-logo", Icon::empty().path("icons/symphh.svg"), "sympHH mark")
+                        .selected(self.settings.visual_logo)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.visual_logo = !this.settings.visual_logo;
+                            this.save_settings();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button("visual-info", IconName::Info, "Track details")
+                        .selected(self.settings.visual_info)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.visual_info = !this.settings.visual_info;
+                            this.save_settings();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button(
+                        "visual-info-style",
+                        IconName::ALargeSmall,
+                        if self.settings.visual_info_pills {
+                            "Show quality as a line of type"
+                        } else {
+                            "Show quality as pills"
+                        },
+                    )
+                    .disabled(!self.settings.visual_info)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.visual_info_pills = !this.settings.visual_info_pills;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    icon_button("visual-lyrics", Lucide::MicVocal, "Current lyric line")
+                        .selected(self.settings.visual_lyrics)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.visual_lyrics = !this.settings.visual_lyrics;
+                            this.save_settings();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button("visual-reading", IconName::CaseSensitive, "Romanised reading")
+                        .selected(self.settings.romanize_lyrics)
+                        .disabled(!self.settings.visual_lyrics)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.romanize_lyrics = !this.settings.romanize_lyrics;
+                            this.save_settings();
+                            this.lyric_line = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button("visual-translation", Lucide::Languages, "English translation")
+                        .selected(self.settings.visual_translation)
+                        .disabled(!self.settings.visual_lyrics)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.visual_translation = !this.settings.visual_translation;
+                            this.save_settings();
+                            // Turning it on fetches English for this song if it isn't there yet.
+                            let needs = this.lyric_translations.is_empty()
+                                && this.translation != TranslationState::Working;
+                            if this.settings.visual_translation && needs {
+                                this.toggle_translation(false, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button(
+                        "close-visualizer",
+                        IconName::Close,
+                        if fullscreen { "Close visualiser (Esc leaves fullscreen)" } else { "Close visualiser (Esc)" },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.close_visualizer(cx))),
+                )
+        });
+        let side = v_flex()
+            .id("visual-switches")
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(96.))
+            .pr_2()
+            .items_end()
+            .justify_center()
+            .on_mouse_move(cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
+            .children(switches);
 
         v_flex()
             .id("visualizer")
@@ -4129,96 +4349,12 @@ impl Shell {
                             }
                         }),
                     ))
-                    .child(
-                        h_flex()
-                            .w(px(320.))
-                            .gap_1()
-                            .items_center()
-                            .justify_end()
-                            .child(
-                                icon_button("visual-logo", Icon::empty().path("icons/symphh.svg"), "sympHH mark")
-                                    .selected(self.settings.visual_logo)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.visual_logo = !this.settings.visual_logo;
-                                        this.save_settings();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                icon_button("visual-info", IconName::Info, "Track details")
-                                    .selected(self.settings.visual_info)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.visual_info = !this.settings.visual_info;
-                                        this.save_settings();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                icon_button(
-                                    "visual-info-style",
-                                    IconName::ALargeSmall,
-                                    if self.settings.visual_info_pills {
-                                        "Show quality as a line of type"
-                                    } else {
-                                        "Show quality as pills"
-                                    },
-                                )
-                                .disabled(!self.settings.visual_info)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.visual_info_pills = !this.settings.visual_info_pills;
-                                    this.save_settings();
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                icon_button("visual-lyrics", Lucide::MicVocal, "Current lyric line")
-                                    .selected(self.settings.visual_lyrics)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.visual_lyrics = !this.settings.visual_lyrics;
-                                        this.save_settings();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                icon_button("visual-reading", IconName::CaseSensitive, "Romanised reading")
-                                    .selected(self.settings.romanize_lyrics)
-                                    .disabled(!self.settings.visual_lyrics)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.romanize_lyrics = !this.settings.romanize_lyrics;
-                                        this.save_settings();
-                                        this.lyric_line = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                icon_button("visual-translation", Lucide::Languages, "English translation")
-                                    .selected(self.settings.visual_translation)
-                                    .disabled(!self.settings.visual_lyrics)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.visual_translation = !this.settings.visual_translation;
-                                        this.save_settings();
-                                        // Turning it on fetches English for this song if it isn't there yet.
-                                        let needs = this.lyric_translations.is_empty()
-                                            && this.translation != TranslationState::Working;
-                                        if this.settings.visual_translation && needs {
-                                            this.toggle_translation(false, cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().text_xs().text_color(p.on_surface_variant).child(if fullscreen {
-                                "Esc leaves fullscreen"
-                            } else {
-                                "Esc closes"
-                            }))
-                            .child(
-                                icon_button("close-visualizer", IconName::Close, "Close visualiser")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_visualizer(cx))),
-                            ),
-                    )
+                    // As wide as the track on the left, so the styles stay in the middle.
+                    .child(div().w(px(320.)))
                         .opacity(controls)
                     })),
             )
+            .child(side)
     }
 
     /// Settings > About: what this is, and thanks to everything it stands on.
@@ -4453,7 +4589,7 @@ impl Shell {
                 .bg(p.surface_container_low)
                 .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
         };
-        scroll_page("settings")
+        scroll_page("settings", &self.page_scroll)
             .child(
                 v_flex().gap_4().child(headline("Settings")).child(h_flex().child(segmented(
                     "settings-tab",
@@ -4500,7 +4636,7 @@ impl Shell {
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
                                 this.settings.cover_color = *on;
                                 this.save_settings();
-                                this.update_scheme(cx);
+                                this.recolor(cx);
                                 cx.notify();
                             })),
                         p,
@@ -4571,6 +4707,21 @@ impl Shell {
                                 this.save_settings();
                                 cx.notify();
                             })),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Visualiser colours",
+                        "For Line, Ring and Spokes: colours that flow along them, or the theme's one colour.",
+                        segmented(
+                            "visual-colours",
+                            &["Gradient", "Single colour"],
+                            if self.settings.visual_gradient { 0 } else { 1 },
+                            cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                                this.settings.visual_gradient = picked.first() != Some(&1);
+                                this.save_settings();
+                                cx.notify();
+                            }),
+                        ),
                         p,
                     ))
             }))
@@ -4827,7 +4978,7 @@ impl Shell {
                 self.track_menu(row, i, cx)
             })
             .collect();
-        scroll_page("home")
+        scroll_page("home", &self.page_scroll)
             .child(
                 v_flex().gap_1().child(headline("Home")).child(
                     div().text_sm().text_color(p.on_surface_variant).child(format!(
@@ -4840,7 +4991,13 @@ impl Shell {
             )
             .child(section(
                 "Recently added",
-                h_flex().id("recent-albums").w_full().gap_2().overflow_x_scroll().children(album_cards),
+                h_flex()
+                    .id("recent-albums")
+                    .w_full()
+                    .gap_2()
+                    .track_scroll(&self.recent_scroll)
+                    .overflow_x_scroll()
+                    .children(album_cards),
             ))
             .child(section("New tracks", v_flex().children(track_rows)))
             .into_any_element()
@@ -5120,7 +5277,7 @@ impl Shell {
                         })),
                 )
         });
-        scroll_page("playlists")
+        scroll_page("playlists", &self.page_scroll)
             .child(
                 h_flex()
                     .justify_between()
@@ -5515,7 +5672,7 @@ impl Shell {
                 .into_any_element();
         };
         let cards: Vec<_> = artist.albums.iter().map(|&i| self.album_card(i, p, cx)).collect();
-        scroll_page("artist")
+        scroll_page("artist", &self.page_scroll)
             .child(back_button("Artists", cx.listener(|this, _, window, cx| this.go(View::Artists, window, cx))))
             .child(
                 v_flex()
@@ -5546,7 +5703,7 @@ impl Shell {
                 self.track_menu(row, i, cx)
             })
             .collect();
-        scroll_page("album")
+        scroll_page("album", &self.page_scroll)
             .child(back_button("Albums", cx.listener(|this, _, window, cx| this.go(View::Albums, window, cx))))
             .child(
                 h_flex()
@@ -5586,7 +5743,7 @@ impl Shell {
     fn sources_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let form = self.form.open.then(|| self.server_form(p, cx).into_any_element());
         let cards: Vec<_> = self.sources.iter().map(|s| self.source_card(s, p, cx).into_any_element()).collect();
-        scroll_page("sources")
+        scroll_page("sources", &self.page_scroll)
             .child(
                 h_flex()
                     .justify_between()
@@ -5788,8 +5945,7 @@ impl Shell {
         let idle = track.is_none();
         let secs = track.map(|t| t.secs).unwrap_or(0);
         let source = track.and_then(|t| self.source(&t.source_id)).map(|s| s.label());
-        let bar_seek = self.wavy_seek("bar-seek", &self.bar_seek_bounds, p, cx).into_any_element();
-        let track = self.current();
+        let bar_seek = self.bar_seek.clone();
         let now_playing = match track {
             Some(t) => h_flex()
                 .id("now-playing")
@@ -5925,6 +6081,162 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// The navigation rail and the page beside it.
+    fn main_area(&self, immersive: bool, p: Palette, cx: &mut Context<Self>) -> Div {
+        let page = if self.page_keeps(cx) {
+            let style = StyleRefinement::default().flex_1().min_h_0().w_full();
+            self.page_pane.clone().cached(style).into_any_element()
+        } else {
+            self.page(p, cx)
+        };
+        let rail = self.rail_pane.clone().cached(StyleRefinement::default().w(RAIL).h_full().flex_none());
+        h_flex().flex_1().min_h_0().child(rail).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .mr_3()
+                .when(immersive, |d| d.mb_3())
+                .rounded(px(24.))
+                .bg(p.surface)
+                .overflow_hidden()
+                .children(self.notice_bar(p, cx))
+                .child(page),
+        )
+    }
+
+    /// The player bar, which slides away when the now-playing page opens and
+    /// back when it closes. `None` once it is out of sight.
+    fn sliding_bar(&self, immersive: bool, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const SLIDE: Duration = Duration::from_millis(260);
+        // A little longer than the slide, so its last frame is always drawn.
+        if immersive && (!self.mode_animates || self.mode_since.elapsed() > SLIDE * 2) {
+            return None;
+        }
+        let bar = div().flex_none().overflow_hidden().child(self.player_bar(p, cx));
+        if !self.mode_animates {
+            return Some(bar.h(px(96.)).into_any_element());
+        }
+        let slide = Animation::new(SLIDE).with_easing(ease_in_out);
+        Some(
+            bar.with_animation(("bar-slide", self.mode_epoch), slide, move |bar, t| {
+                let shown = if immersive { 1. - t } else { t };
+                bar.h(px(96. * shown)).opacity(shown)
+            })
+            .into_any_element(),
+        )
+    }
+}
+
+/// Which of the two seek bars.
+#[derive(Clone, Copy, PartialEq)]
+enum SeekPlace {
+    /// On the now-playing page.
+    Page,
+    /// In the bar along the bottom.
+    Bar,
+}
+
+/// A seek bar as a view of its own, so that moving it doesn't make the
+/// cached parts of the window (see `Pane`) build again.
+struct SeekBar {
+    shell: WeakEntity<Shell>,
+    place: SeekPlace,
+    /// Draws a plain bar again once it has moved.
+    wake: Option<Task<()>>,
+}
+
+impl SeekBar {
+    fn new(place: SeekPlace, cx: &mut Context<Shell>) -> Entity<Self> {
+        let shell = cx.entity().downgrade();
+        cx.new(|_| Self { shell, place, wake: None })
+    }
+}
+
+impl Render for SeekBar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.m3();
+        let place = self.place;
+        let drawn = self.shell.update(cx, |shell, cx| {
+            let (id, cell) = match place {
+                SeekPlace::Page => ("page-seek", &shell.page_seek_bounds),
+                SeekPlace::Bar => ("bar-seek", &shell.bar_seek_bounds),
+            };
+            let moving = shell.playing && !shell.loading && shell.scrub.is_none();
+            let secs = shell.current().map(|t| t.secs).unwrap_or(0);
+            let width = f32::from(cell.get().size.width);
+            let wait = seek_redraw(shell.settings.wavy_seek, width, secs, shell.settings.playback.speed);
+            (shell.wavy_seek(id, cell, p, cx).into_any_element(), wait.filter(|_| moving))
+        });
+        let Ok((bar, wait)) = drawn else { return div().into_any_element() };
+        self.wake = wait.map(|wait| wake_after(wait, cx));
+        bar
+    }
+}
+
+/// A large part of the window that doesn't move with the music.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// The navigation rail.
+    Rail,
+    /// The library page.
+    Page,
+    /// The queue or lyrics beside the player.
+    Side,
+}
+
+/// Holds one such part. It is built again only when the shell reports a
+/// change, or when something inside it asks (hovering, scrolling, a loaded
+/// cover); every other frame reuses what was drawn before.
+struct Pane {
+    shell: WeakEntity<Shell>,
+    part: Part,
+    /// Draws the lyrics again when the next line starts.
+    wake: Option<Task<()>>,
+    _shell_changes: Subscription,
+}
+
+impl Pane {
+    fn new(part: Part, cx: &mut Context<Shell>) -> Entity<Self> {
+        let shell = cx.entity();
+        cx.new(|cx| Self {
+            shell: shell.downgrade(),
+            part,
+            wake: None,
+            _shell_changes: cx.observe(&shell, |_, _, cx| cx.notify()),
+        })
+    }
+}
+
+impl Render for Pane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.m3();
+        let part = self.part;
+        let drawn = self.shell.update(cx, |shell, cx| match part {
+            Part::Rail => (h_flex().child(shell.nav_rail(p, cx)), None),
+            Part::Page => (v_flex().child(shell.page(p, cx)), None),
+            Part::Side => {
+                if shell.settings.player_panel == PlayerPanel::Lyrics {
+                    shell.follow_lyrics(window);
+                }
+                (h_flex().children(shell.side_panel(p, cx)), shell.lyrics_wait())
+            }
+        });
+        let Ok((content, wait)) = drawn else { return div() };
+        self.wake = wait.map(|wait| wake_after(wait, cx));
+        content.size_full()
+    }
+}
+
+/// Draw this view again after `wait`, unless the task is dropped first.
+fn wake_after<V: 'static>(wait: Duration, cx: &mut Context<V>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(wait).await;
+        this.update(cx, |_, cx| cx.notify()).ok();
+    })
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A colour scheme change fades in over a few frames.
@@ -5943,12 +6255,15 @@ impl Render for Shell {
         let viewport = window.viewport_size();
         let below = if immersive { 12. } else { 96. };
         self.pane = (f32::from(viewport.width) - 100., f32::from(viewport.height) - 52. - below);
-        let notice = self.notice_bar(p, cx).map(|n| n.into_any_element());
-        let nav = self.nav_rail(p, cx).into_any_element();
-        let page = self.page(p, cx);
         if immersive != self.was_immersive {
             self.was_immersive = immersive;
             self.mode_epoch += 1;
+            self.mode_since = std::time::Instant::now();
+            self.mode_animates = true;
+        }
+        // Nothing left to visualise once the queue is empty.
+        if self.visualizer_open && self.current().is_none() {
+            self.visualizer_open = false;
         }
         // Keep the screen on while the visualiser shows music playing, and only then.
         let watching = self.visualizer_open && self.playing;
@@ -6009,7 +6324,23 @@ impl Render for Shell {
             if self.playing {
                 let energy = self.levels.iter().sum::<f32>() / self.levels.len().max(1) as f32;
                 self.visual_turn = (self.visual_turn + seconds.min(0.1) * (0.08 + 0.25 * energy)) % std::f32::consts::TAU;
+                // The colours go once around in about ten seconds.
+                self.visual_drift = (self.visual_drift + seconds.min(0.1) * (0.06 + 0.12 * energy)) % 1.;
             }
+            // Mono means no colour at all, so there the theme's grey is used.
+            let stops = if self.cover_colours.is_empty() || self.settings.color_style == ColorStyle::Mono {
+                material::theme_colours(p.primary)
+            } else {
+                self.cover_colours.clone()
+            };
+            let key = Some((stops, Theme::global(cx).is_dark()));
+            if self.flow_key != key {
+                if let Some((stops, dark)) = &key {
+                    self.flow.aim(material::flow_through(stops, *dark));
+                }
+                self.flow_key = key;
+            }
+            self.flow.step(Duration::from_secs_f32(seconds.min(0.1)));
             if !self.playing && self.levels.iter().chain(&self.wave).any(|l| l.abs() > 0.0005) {
                 window.request_animation_frame();
             }
@@ -6018,33 +6349,17 @@ impl Render for Shell {
         if self.visualizer_open && self.settings.visual_lyrics && matches!(self.lyrics, Lyrics::Unloaded) {
             self.load_lyrics(cx);
         }
-        if immersive && self.settings.player_panel == PlayerPanel::Lyrics {
-            if matches!(self.lyrics, Lyrics::Unloaded) {
-                self.load_lyrics(cx);
-            }
-            self.follow_lyrics(window);
+        if immersive
+            && self.settings.player_panel == PlayerPanel::Lyrics
+            && matches!(self.lyrics, Lyrics::Unloaded)
+        {
+            self.load_lyrics(cx);
         }
-        // The bar slides away when the now-playing page opens and back when it
-        // closes. Before the first switch it just sits there.
-        let epoch = self.mode_epoch;
-        let bar = div().flex_none().overflow_hidden().child(self.player_bar(p, cx));
-        let player = if epoch == 0 {
-            bar.h(px(96.)).into_any_element()
-        } else {
-            bar.with_animation(
-                ("bar-slide", epoch),
-                Animation::new(Duration::from_millis(260)).with_easing(ease_in_out),
-                move |bar, t| {
-                    let shown = if immersive { 1. - t } else { t };
-                    bar.h(px(96. * shown)).opacity(shown)
-                },
-            )
-            .into_any_element()
-        };
-        // Nothing left to visualise once the queue is empty.
-        if self.visualizer_open && self.current().is_none() {
-            self.visualizer_open = false;
-        }
+        // The visualiser covers the whole window, so nothing under it is built.
+        let covered = self.visualizer_open;
+        let main = (!covered).then(|| self.main_area(immersive, p, cx));
+        let title = (!covered).then(|| self.title_bar(p, cx).into_any_element());
+        let bar = if covered { None } else { self.sliding_bar(immersive, p, cx) };
         let visualizer = self.visualizer_open.then(|| self.visualizer_view(window, p, cx).into_any_element());
         let picker = self.adding.clone().map(|tracks| self.playlist_picker(&tracks, p, cx).into_any_element());
         let shortcuts = self.show_shortcuts.then(|| self.shortcuts_overlay(p, cx).into_any_element());
@@ -6122,23 +6437,9 @@ impl Render for Shell {
             .size_full()
             .bg(p.surface_container)
             .text_color(p.on_surface)
-            .child(self.title_bar(p, cx))
-            .child(
-                h_flex().flex_1().min_h_0().child(nav).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .mr_3()
-                        .when(immersive, |d| d.mb_3())
-                        .rounded(px(24.))
-                        .bg(p.surface)
-                        .overflow_hidden()
-                        .children(notice)
-                        .child(page),
-                ),
-            )
-            .child(player)
+            .children(title)
+            .children(main)
+            .children(bar)
             .children(visualizer)
             .children(picker)
             .children(shortcuts)
@@ -6169,9 +6470,47 @@ fn plural(n: usize, noun: &str) -> String {
     if n == 1 { format!("{digits} {noun}") } else { format!("{digits} {noun}s") }
 }
 
-/// A page that scrolls as a whole.
-fn scroll_page(id: &'static str) -> impl ParentElement + IntoElement {
-    v_flex().id(id).flex_1().min_h_0().w_full().min_w_0().p_8().gap_8().overflow_y_scrollbar()
+/// A page that scrolls as a whole, from the position kept in `scroll`.
+fn scroll_page(id: &'static str, scroll: &ScrollHandle) -> ScrollPage {
+    ScrollPage { id, scroll: scroll.clone(), content: v_flex().p_8().gap_8() }
+}
+
+/// Like `overflow_y_scrollbar`, which keeps the position to itself and
+/// forgets it when the page isn't drawn, as while the visualiser covers it.
+#[derive(IntoElement)]
+struct ScrollPage {
+    id: &'static str,
+    scroll: ScrollHandle,
+    content: Div,
+}
+
+impl ParentElement for ScrollPage {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.content.extend(elements);
+    }
+}
+
+impl RenderOnce for ScrollPage {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let area = div()
+            .id(self.id)
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .lock_scroll_axis()
+            .child(self.content.flex_none().w_full().min_h_full());
+        v_flex()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(ScrollBounce::new((ElementId::from(self.id), "bounce"), &self.scroll, area))
+            .child(Scrollbar::vertical(&self.scroll))
+    }
 }
 
 /// A page whose body is a virtual list that does its own scrolling.
@@ -6227,6 +6566,52 @@ const WAVE_LAYERS: [WaveLayer; 3] = [
     WaveLayer { span: 2048, back: 2048, blur: 128, lock: true, height: -0.4, pull: 10., stroke: 2., opacity: 0.35 },
 ];
 
+/// Whether a visualiser style can be drawn in flowing colours.
+fn has_flow(style: Visualizer) -> bool {
+    matches!(style, Visualizer::Line | Visualizer::Ring | Visualizer::RingBands)
+}
+
+/// What the Line, Ring and Spokes visualisers are drawn with.
+enum Ink {
+    Single(Hsla),
+    /// Colours that run along the shape and join up at its ends.
+    Flow { colours: Rc<[Hsla]>, drift: f32 },
+}
+
+impl Ink {
+    /// The colour `along` (0..=1) the shape.
+    fn at(&self, along: f32) -> Hsla {
+        match self {
+            Ink::Single(colour) => *colour,
+            Ink::Flow { colours, drift } => material::colour_along(colours, along - drift),
+        }
+    }
+
+    /// Draw a line through `points`. `behind` is what it is drawn over, for
+    /// lines that let some of it through.
+    fn line(&self, points: &[Point<Pixels>], width: f32, alpha: f32, behind: Hsla, window: &mut Window) {
+        // A path has one colour, so a flowing line is drawn in short pieces.
+        // Their round ends overlap, which only a solid colour hides.
+        const PIECE: usize = 3;
+        let last = points.len().saturating_sub(1);
+        let (piece, line_cap) = match self {
+            Ink::Single(_) => (last.max(1), LineCap::Butt),
+            Ink::Flow { .. } => (PIECE, LineCap::Round),
+        };
+        for start in (0..last).step_by(piece) {
+            let end = (start + piece).min(last);
+            let options = StrokeOptions { line_width: width, line_cap, ..Default::default() };
+            let mut line = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            line.move_to(points[start]);
+            points[start + 1..=end].iter().for_each(|to| line.line_to(*to));
+            let colour = self.at((start + end) as f32 / 2. / last as f32).opacity(alpha);
+            if let Ok(path) = line.build() {
+                window.paint_path(path, if alpha < 1. { behind.blend(colour) } else { colour });
+            }
+        }
+    }
+}
+
 /// Draw one of the drawn (non-ASCII) visualiser styles into `bounds`.
 fn paint_visualizer(
     style: Visualizer,
@@ -6235,6 +6620,7 @@ fn paint_visualizer(
     radius: f32,
     // How far the circular styles have turned, in radians.
     turn: f32,
+    ink: &Ink,
     p: Palette,
     window: &mut Window,
 ) {
@@ -6271,14 +6657,8 @@ fn paint_visualizer(
                     window.paint_path(path, p.primary.opacity(0.3));
                 }
             }
-            let mut line = PathBuilder::stroke(px(3.));
-            for (i, level) in levels.iter().enumerate() {
-                let to = at(x_of(i), y_of(*level));
-                if i == 0 { line.move_to(to) } else { line.line_to(to) }
-            }
-            if let Ok(path) = line.build() {
-                window.paint_path(path, p.primary);
-            }
+            let points: Vec<_> = levels.iter().enumerate().map(|(i, level)| at(x_of(i), y_of(*level))).collect();
+            ink.line(&points, 3., 1., p.surface, window);
         }
         Visualizer::Wave => {
             // Here `levels` holds the layers' waveforms, -1.0..=1.0 around the
@@ -6328,15 +6708,11 @@ fn paint_visualizer(
                     window.paint_path(path, p.primary.opacity(0.16));
                 }
                 // An echo of the shape closer in gives it depth.
+                let behind = p.surface.blend(p.primary.opacity(0.16));
                 for (extra, width, alpha) in [(0.55, 2., 0.45), (1., 3., 1.)] {
-                    let mut ring = PathBuilder::stroke(px(width));
-                    let points = outline(extra);
-                    for (i, to) in points.iter().chain(points.first()).enumerate() {
-                        if i == 0 { ring.move_to(*to) } else { ring.line_to(*to) }
-                    }
-                    if let Ok(path) = ring.build() {
-                        window.paint_path(path, p.primary.opacity(alpha));
-                    }
+                    let mut points = outline(extra);
+                    points.extend(points.first().copied());
+                    ink.line(&points, width, alpha, behind, window);
                 }
             } else {
                 // Spokes: every other point, each a rounded bar growing outwards,
@@ -6347,7 +6723,7 @@ fn paint_visualizer(
                     spoke.move_to(spot(i, radius + 8.));
                     spoke.line_to(spot(i, radius + 12. + level * reach));
                     if let Ok(path) = spoke.build() {
-                        window.paint_path(path, p.primary.opacity(0.55 + 0.45 * level));
+                        window.paint_path(path, ink.at(i as f32 / total as f32).opacity(0.55 + 0.45 * level));
                     }
                 }
             }
@@ -6572,4 +6948,45 @@ fn time_label(text: String, p: Palette) -> Div {
 
 fn icon_button(id: &'static str, icon: impl Into<Icon>, tooltip: &'static str) -> Button {
     Button::new(id).ghost().rounded(ButtonRounded::Size(px(20.))).icon(icon.into()).tooltip(tooltip)
+}
+
+/// How long the seek bar can wait before it is drawn again while music plays.
+/// `None` means it is drawn with every frame of the screen, which the moving
+/// wave needs. A plain bar waits until it has moved half a pixel.
+fn seek_redraw(wavy: bool, width: f32, secs: u32, speed: f32) -> Option<Duration> {
+    if wavy {
+        return None;
+    }
+    // The time beside the bar has to stay right too, so half a second at most.
+    const LONGEST: f32 = 0.5;
+    let pixels_a_second = width * speed / secs.max(1) as f32;
+    let wait = if secs > 0 && pixels_a_second > 0. { (0.5 / pixels_a_second).min(LONGEST) } else { LONGEST };
+    Some(Duration::from_secs_f32(wait))
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI has a `test` attribute of its own.
+    use super::{Duration, seek_redraw};
+
+    #[test]
+    fn a_wavy_seek_bar_follows_the_screen() {
+        assert_eq!(seek_redraw(true, 560., 240, 1.), None);
+    }
+
+    #[test]
+    fn a_plain_seek_bar_waits_until_it_has_moved() {
+        // 560 pixels in 280 seconds is two pixels a second.
+        assert_eq!(seek_redraw(false, 560., 280, 1.), Some(Duration::from_millis(250)));
+        // Twice the speed, half the wait.
+        assert_eq!(seek_redraw(false, 560., 280, 2.), Some(Duration::from_millis(125)));
+    }
+
+    #[test]
+    fn a_plain_seek_bar_never_waits_longer_than_the_clock() {
+        let longest = Some(Duration::from_millis(500));
+        assert_eq!(seek_redraw(false, 560., 36_000, 1.), longest, "a ten-hour track");
+        assert_eq!(seek_redraw(false, 560., 0, 1.), longest, "a track of unknown length");
+        assert_eq!(seek_redraw(false, 0., 280, 1.), longest, "a bar that was never laid out");
+    }
 }
