@@ -378,6 +378,8 @@ pub struct Player {
     shared: Arc<Shared>,
     /// Numbers sources as they start, for `Recent::owner`.
     started: Cell<u64>,
+    /// The number of the source that was last told to play.
+    current: Cell<u64>,
     speed: Cell<f32>,
 }
 
@@ -403,7 +405,11 @@ impl Player {
             }
         })?;
         let [first, second] = rx.recv().context("audio thread stopped before it started")??;
-        Ok(Self {
+        Ok(Self::with_decks(first, second))
+    }
+
+    fn with_decks(first: rodio::Player, second: rodio::Player) -> Self {
+        Self {
             decks: [
                 Deck { player: first, fade: Arc::new(Fade::new()) },
                 Deck { player: second, fade: Arc::new(Fade::new()) },
@@ -413,8 +419,9 @@ impl Player {
             recent: Arc::default(),
             shared: Arc::default(),
             started: Cell::new(0),
+            current: Cell::new(0),
             speed: Cell::new(1.),
-        })
+        }
     }
 
     fn deck(&self) -> &Deck {
@@ -459,6 +466,7 @@ impl Player {
             self.deck().player.append(self.chain(audio, old, gain_db, 1.));
             self.deck().player.play();
         }
+        self.current.set(self.started.get());
     }
 
     /// Line a track up to follow the current one with no gap.
@@ -532,6 +540,11 @@ impl Player {
     /// How far into the track playback is. (The deck counts in played time,
     /// which runs faster or slower than the track when the speed is not 1.)
     pub fn position(&self) -> Duration {
+        // Until a new track's first sound, the deck still tells where the one
+        // before it was.
+        if self.recent.lock().is_ok_and(|recent| recent.owner < self.current.get()) {
+            return Duration::ZERO;
+        }
         self.deck().player.get_pos().mul_f32(self.speed.get())
     }
 
@@ -604,6 +617,29 @@ mod tests {
         assert_eq!(decoder.total_duration(), Some(Duration::from_secs(2)));
         decoder.try_seek(Duration::from_secs(1)).unwrap();
         assert_eq!(decoder.count(), 8000, "one second of samples left after seeking to 1s");
+    }
+
+    #[test]
+    fn a_new_song_starts_at_zero_even_before_it_sounds() {
+        let (first, mut sound) = rodio::Player::new();
+        let (second, _silent) = rodio::Player::new();
+        let player = Player::with_decks(first, second);
+        let song = || Audio::from_bytes(wav()).unwrap();
+        player.play(song(), 0., 0.);
+        sound.by_ref().take(12_000).for_each(drop);
+        assert!(player.position() > Duration::from_millis(500), "{:?}", player.position());
+        // The next one takes a moment to load; the output goes on without it.
+        player.stop();
+        sound.by_ref().take(4_000).for_each(drop);
+        assert!(player.finished());
+        player.play(song(), 0., 0.);
+        assert_eq!(player.position(), Duration::ZERO, "not where the last one was");
+        sound.by_ref().take(12_000).for_each(drop);
+        assert!(player.position() > Duration::from_millis(500), "and then it counts: {:?}", player.position());
+        // One lined up behind it changes nothing yet.
+        let before = player.position();
+        player.queue(song(), 0.);
+        assert_eq!(player.position(), before);
     }
 
     #[test]

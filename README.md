@@ -94,6 +94,8 @@ Open **Sources** and choose **Add folder** or **Add server**.
   token is kept, in the system keychain, or in a file only you can read if no
   keychain is available.
 - Remote tracks are downloaded in full before they play.
+- The switch beside a source hides its songs everywhere, without removing it.
+  Likes and playlists come back with it when you switch it on again.
 
 ## Things that go online
 

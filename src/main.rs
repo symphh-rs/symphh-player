@@ -10,6 +10,7 @@ mod material;
 mod media;
 mod player;
 mod romanize;
+mod scroll;
 mod secrets;
 mod sources;
 mod update;

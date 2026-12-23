@@ -19,6 +19,13 @@ pub struct SourceConfig {
     /// Unique, never reused. Also the key for this source's secret.
     pub id: String,
     pub kind: SourceKind,
+    /// Off hides its songs everywhere, without forgetting the source.
+    #[serde(default = "on")]
+    pub enabled: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 impl SourceConfig {
@@ -451,14 +458,22 @@ mod tests {
     #[test]
     fn sources_round_trip_as_json() {
         let sources = vec![
-            SourceConfig { id: "a".into(), kind: SourceKind::Local { path: "/music".into() } },
+            SourceConfig { id: "a".into(), kind: SourceKind::Local { path: "/music".into() }, enabled: true },
             SourceConfig {
                 id: "b".into(),
                 kind: SourceKind::Subsonic { url: "https://m.example".into(), username: "alice".into() },
+                enabled: false,
             },
         ];
         let json = serde_json::to_string(&sources).unwrap();
         assert!(json.contains(r#""type":"subsonic""#));
         assert_eq!(serde_json::from_str::<Vec<SourceConfig>>(&json).unwrap(), sources);
+    }
+
+    #[test]
+    fn sources_saved_before_the_switch_existed_are_on() {
+        let json = r#"[{"id":"a","kind":{"type":"local","path":"/music"}}]"#;
+        let sources: Vec<SourceConfig> = serde_json::from_str(json).unwrap();
+        assert!(sources[0].enabled);
     }
 }

@@ -170,6 +170,24 @@ fn to_rgb(colour: Hsla) -> Rgb {
     Rgb::new(channel(c.r), channel(c.g), channel(c.b))
 }
 
+/// A cover's colour, to draw with on a dark or a light theme.
+pub fn as_seen(colour: Rgb, dark: bool) -> Hsla {
+    rgb(hex(Rgb::from(readable(colour, dark)))).into()
+}
+
+/// Lightened if it is too dark for a dark theme, darkened if it is too light
+/// for a light one. Otherwise left alone.
+fn readable(colour: Rgb, dark: bool) -> material_colors::hct::Hct {
+    let (darkest, lightest) = tones(dark);
+    let c = material_colors::hct::Hct::new(colour);
+    material_colors::hct::Hct::from(c.get_hue(), c.get_chroma(), c.get_tone().clamp(darkest, lightest))
+}
+
+/// How dark and how light a cover's colours may be drawn.
+fn tones(dark: bool) -> (f64, f64) {
+    if dark { (56., 92.) } else { (28., 55.) }
+}
+
 /// A loop of colours that passes through each of `colours` and comes back to
 /// the first. Neighbours blend straight into each other, so nothing shows that
 /// isn't in `colours`. Dark ones are lightened to show on a dark theme, and
@@ -178,12 +196,8 @@ pub fn flow_through(colours: &[Rgb], dark: bool) -> Vec<Hsla> {
     use material_colors::color::Lab;
     use material_colors::hct::Hct;
     const STEPS: usize = 256;
-    let (darkest, lightest) = if dark { (56., 92.) } else { (28., 55.) };
-    let mut stops: Vec<Hct> = colours
-        .iter()
-        .map(|c| Hct::new(*c))
-        .map(|c| Hct::from(c.get_hue(), c.get_chroma(), c.get_tone().clamp(darkest, lightest)))
-        .collect();
+    let (darkest, lightest) = tones(dark);
+    let mut stops: Vec<Hct> = colours.iter().map(|c| readable(*c, dark)).collect();
     // Around the colour wheel, so that each blends into a near one.
     stops.sort_by(|a, b| a.get_hue().total_cmp(&b.get_hue()));
     if let [only] = stops[..] {
@@ -574,7 +588,7 @@ mod source_tests {
 #[cfg(test)]
 mod flow_tests {
     // Not `super::*`: that brings in GPUI's own `test` attribute.
-    use super::{Flow, Hsla, Rgb, Rgba, colour_along, flow_through, rgb, theme_colours, top_colours};
+    use super::{Flow, Hsla, Rgb, Rgba, as_seen, colour_along, flow_through, rgb, theme_colours, top_colours};
     use material_colors::hct::Hct;
 
     const CYAN: u32 = 0x18A8D8;
@@ -614,6 +628,19 @@ mod flow_tests {
             assert!(top.iter().any(|c| near(Hct::new(*c).get_hue(), hue(colour), 12.)), "{colour:06x} missing from {top:?}");
         }
         assert_eq!(top.len(), 3, "black can't be seen, so it isn't one of them: {top:?}");
+    }
+
+    #[test]
+    fn a_covers_colour_is_drawn_as_it_is() {
+        // Easy to see on black, so nothing about it changes.
+        assert!(apart(as_seen(Rgb::from_u32(CYAN), true), rgb(CYAN).into()) < 0.02);
+        // Too dark there: lighter, but still the same colour.
+        let brown = hct(as_seen(Rgb::from_u32(BROWN), true));
+        assert!(near(brown.get_hue(), hue(BROWN), 6.), "{brown:?}");
+        assert!(brown.get_tone() >= 55., "{brown:?}");
+        // And the other way around on white.
+        let cyan = hct(as_seen(Rgb::from_u32(CYAN), false));
+        assert!(near(cyan.get_hue(), hue(CYAN), 6.) && cyan.get_tone() <= 56., "{cyan:?}");
     }
 
     #[test]

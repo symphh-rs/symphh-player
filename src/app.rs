@@ -24,7 +24,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::config::{self, Collections, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
-use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric, format_time, hue_of, next_lyric_at, parse_lyrics};
+use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
@@ -484,6 +484,11 @@ pub struct Shell {
     /// visualiser and the progress bar flow through. `flow_key` is what that was last made from:
     /// the colours, and whether the theme is dark.
     cover_colours: Vec<material::Rgb>,
+    /// The one colour that stands for the cover, which the theme is made from
+    /// too, and what the Wave visualiser is drawn in.
+    cover_accent: Option<material::Rgb>,
+    accent: material::Flow,
+    accent_key: Option<Hsla>,
     flow: material::Flow,
     flow_key: Option<(Vec<material::Rgb>, bool)>,
     /// When the colours last moved on. The visualiser and the progress bar
@@ -510,8 +515,11 @@ pub struct Shell {
     /// For Japanese lines with kanji: the line split up with furigana.
     lyric_ruby: Vec<Option<Vec<crate::romanize::Ruby>>>,
     lyrics_scroll: ScrollHandle,
-    /// The line the lyrics view last scrolled to.
-    lyric_line: Option<usize>,
+    /// Keeps lists gliding after the wheel or fingers stop.
+    momentum: crate::scroll::Momentum,
+    /// Where the lyrics view last scrolled to: a line, or the top (`Some(None)`)
+    /// before the first one is sung. `None` makes it find its place again.
+    lyric_line: Option<Option<usize>>,
     /// Scroll offset the lyrics view is gliding towards.
     lyric_target: Option<f32>,
     /// Auto-scroll is paused until then, after the user scrolled by hand.
@@ -748,6 +756,9 @@ impl Shell {
             visual_frame: std::time::Instant::now(),
             visual_turn: 0.,
             cover_colours: Vec::new(),
+            cover_accent: None,
+            accent: Default::default(),
+            accent_key: None,
             flow: material::Flow::default(),
             flow_key: None,
             flow_frame: std::time::Instant::now(),
@@ -762,6 +773,7 @@ impl Shell {
             translation: TranslationState::None,
             show_translation: true,
             lyrics_scroll: ScrollHandle::new(),
+            momentum: Default::default(),
             lyric_line: None,
             lyric_target: None,
             lyric_hold: None,
@@ -839,7 +851,7 @@ impl Shell {
         }
         this.watch_playback_sliders(cx);
         this.restore_session(window, cx);
-        for source in this.sources.clone() {
+        for source in this.enabled_sources().cloned().collect::<Vec<_>>() {
             this.sync(source, cx);
         }
 
@@ -958,6 +970,71 @@ impl Shell {
         self.sources.iter().find(|s| s.id == id)
     }
 
+    /// The sources whose songs are shown.
+    fn enabled_sources(&self) -> impl Iterator<Item = &SourceConfig> {
+        self.sources.iter().filter(|s| s.enabled)
+    }
+
+    fn is_enabled(&self, id: &str) -> bool {
+        self.source(id).is_some_and(|s| s.enabled)
+    }
+
+    /// Show or hide a source's songs.
+    fn enable_source(&mut self, id: &str, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.sources.iter().position(|s| s.id == id) else { return };
+        let was = std::mem::replace(&mut self.sources[index].enabled, on);
+        if let Err(err) = config::save_sources(&self.sources) {
+            self.sources[index].enabled = was;
+            self.notice = Some(format!("Could not save the source: {err:#}"));
+            cx.notify();
+            return;
+        }
+        self.drop_hidden_songs(window, cx);
+        self.rebuild(cx);
+        if on {
+            let source = self.sources[index].clone();
+            if self.synced.contains_key(id) {
+                self.fetch_covers(source, cx);
+            } else if !matches!(self.status.get(id), Some(Status::Syncing)) {
+                self.sync(source, cx);
+            }
+        }
+    }
+
+    /// Take songs out of the queue whose source was switched off or removed.
+    /// If one of them is current, the next one left takes over.
+    fn drop_hidden_songs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut queue = std::mem::take(&mut self.queue);
+        let lined_up = self.next_up.filter(|_| self.gapless_queued);
+        let thinned = thin_out(&mut queue, self.position, lined_up, |t| !self.is_enabled(&t.source_id));
+        self.queue = queue;
+        let Some(thinned) = thinned else { return };
+        self.queue_rev += 1;
+        self.position = thinned.position;
+        self.next_up = thinned.lined_up;
+        if !thinned.playing_went {
+            self.plan_next(cx);
+            cx.notify();
+            return;
+        }
+        let follows = self.position < self.queue.len();
+        let go_on = (self.playing || self.loading)
+            && !self.queue.is_empty()
+            && (follows || self.settings.playback.repeat == Repeat::All);
+        if !follows {
+            self.position = 0;
+        }
+        self.stop();
+        // Where the song that went was left off means nothing to this one.
+        self.resume_at = None;
+        if go_on {
+            self.start_current(window, cx);
+        } else {
+            self.begin_track(cx);
+            self.publish_media();
+        }
+    }
+
     /// (Re)load a source's tracks in the background.
     fn sync(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
         self.status.insert(source.id.clone(), Status::Syncing);
@@ -994,6 +1071,9 @@ impl Shell {
     /// Download covers a remote source has that are not cached yet, in
     /// batches, refreshing the library after each batch.
     fn fetch_covers(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
+        if !self.is_enabled(&source.id) {
+            return;
+        }
         let mut missing: Vec<(String, PathBuf)> = self
             .synced
             .get(&source.id)
@@ -1019,7 +1099,7 @@ impl Shell {
                 }
                 // Only fill in the new covers: no re-sort, no scroll jump.
                 let alive = this.update(cx, |this, cx| {
-                    let alive = this.source(&source.id).is_some();
+                    let alive = this.is_enabled(&source.id);
                     if alive && this.library.refresh_covers() {
                         this.adopt_queue_covers();
                         this.publish_media();
@@ -1044,17 +1124,16 @@ impl Shell {
         }
     }
 
-    /// Rebuild the merged library from what each current source last synced.
+    /// Rebuild the merged library from what each enabled source last synced.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let tracks = self
-            .sources
-            .iter()
+            .enabled_sources()
             .filter_map(|s| self.synced.get(&s.id))
             .flatten()
             .cloned()
             .collect();
         self.library = Library::build(tracks);
-        if self.source_filter.as_ref().is_some_and(|id| self.source(id).is_none()) {
+        if self.source_filter.as_ref().is_some_and(|id| !self.is_enabled(id)) {
             self.source_filter = None;
         }
         self.refresh_album_view();
@@ -1312,10 +1391,13 @@ impl Shell {
             self.lyric_hold = None;
             self.lyric_line = None;
         }
-        let position = self.exact_position();
-        let now = current_lyric(lines, position);
-        if now != self.lyric_line {
-            if let Some(line) = now {
+        match lyric_move(lines, self.exact_position(), self.lyric_line) {
+            None => {}
+            Some(None) => {
+                self.lyric_target = Some(0.);
+                self.lyric_line = Some(None);
+            }
+            Some(Some(line)) => {
                 let handle = &self.lyrics_scroll;
                 // Bounds exist only once the list has been laid out; try again next frame if not.
                 if let Some(item) = handle.bounds_for_item(line) {
@@ -1325,12 +1407,10 @@ impl Shell {
                     let centred = top_in_content - (view.size.height - item.size.height) / 2.;
                     let target = -centred.clamp(px(0.), handle.max_offset().y.max(px(0.)));
                     self.lyric_target = Some(f32::from(target));
-                    self.lyric_line = now;
+                    self.lyric_line = Some(Some(line));
                 } else {
                     window.request_animation_frame();
                 }
-            } else {
-                self.lyric_line = None;
             }
         }
         if let Some(target) = self.lyric_target {
@@ -1477,6 +1557,7 @@ impl Shell {
         let Some(path) = cover else {
             self.scheme_cover = None;
             self.cover_colours.clear();
+            self.cover_accent = None;
             return;
         };
         if self.scheme_cover.as_ref() == Some(&path) {
@@ -1493,6 +1574,7 @@ impl Shell {
                 // Skip if another track's cover took over meanwhile.
                 if this.scheme_cover.as_ref() == Some(&path) {
                     let settings = this.settings.clone();
+                    this.cover_accent = found.as_ref().map(|(accent, _)| material::Rgb::from_u32(*accent));
                     let (source, colours) = found.unwrap_or((settings.palette, Vec::new()));
                     this.cover_colours = colours;
                     if settings.cover_color {
@@ -1529,7 +1611,7 @@ impl Shell {
                 if exists {
                     this.notice = Some(format!("{} is already a source.", path.display()));
                 } else {
-                    this.add_source(SourceConfig { id: config::new_id(), kind: SourceKind::Local { path } }, cx);
+                    this.add_source(SourceConfig { id: config::new_id(), kind: SourceKind::Local { path }, enabled: true }, cx);
                 }
                 cx.notify();
             })
@@ -1582,7 +1664,7 @@ impl Shell {
                         if duplicate {
                             let _ = crate::secrets::delete(&id);
                             this.form.error = Some("This server and user is already a source.".into());
-                        } else if this.add_source(SourceConfig { id: id.clone(), kind }, cx) {
+                        } else if this.add_source(SourceConfig { id: id.clone(), kind, enabled: true }, cx) {
                             if store == crate::secrets::Store::File {
                                 this.notice = Some(
                                     "No system keychain was available, so the sign-in token is kept in a \
@@ -1607,7 +1689,7 @@ impl Shell {
         .detach();
     }
 
-    fn remove_source(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn remove_source(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.sources.iter().position(|s| s.id == id) else { return };
         let removed = self.sources.remove(index);
         if let Err(err) = config::save_sources(&self.sources) {
@@ -1621,24 +1703,8 @@ impl Shell {
         }
         self.status.remove(id);
         self.synced.remove(id);
-        self.queue_rev += 1;
         self.confirm_remove = None;
-
-        // Drop its tracks from the queue; stop if one of them is playing.
-        let current_removed = self.queue.get(self.position).is_some_and(|t| t.source_id == id);
-        if current_removed {
-            self.stop();
-            self.queue.clear();
-            self.position = 0;
-            self.publish_media();
-        } else if let Some(current) = self.queue.get(self.position).cloned() {
-            self.queue.retain(|t| t.source_id != id);
-            self.position = self
-                .queue
-                .iter()
-                .position(|t| t.source_id == current.source_id && t.locator == current.locator)
-                .unwrap_or(0);
-        }
+        self.drop_hidden_songs(window, cx);
         self.rebuild(cx);
     }
 
@@ -1966,6 +2032,8 @@ impl Shell {
                 self.playing = true;
                 self.plan_next(cx);
                 self.publish_media();
+                // Its source may have been switched off once it was lined up.
+                self.drop_hidden_songs(window, cx);
             }
             return;
         }
@@ -2005,16 +2073,16 @@ impl Shell {
     /// Bring back the queue and position from the last run, paused.
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = config::load_session();
-        // Tracks from sources that were removed since can't be played.
+        // Tracks from sources that were removed or switched off since can't be played.
         let current = session.queue.get(session.position).map(|t| (t.source_id.clone(), t.locator.clone()));
-        self.queue = session.queue.into_iter().filter(|t| self.source(&t.source_id).is_some()).collect();
+        self.queue = session.queue.into_iter().filter(|t| self.is_enabled(&t.source_id)).collect();
         for track in &mut self.queue {
             track.cover = track.cover.take().filter(|path| path.exists());
         }
-        self.position = current
-            .and_then(|(source, locator)| self.queue.iter().position(|t| t.source_id == source && t.locator == locator))
-            .unwrap_or(0);
-        let same_track = self.position < self.queue.len() && session.elapsed > 0;
+        let found = current
+            .and_then(|(source, locator)| self.queue.iter().position(|t| t.source_id == source && t.locator == locator));
+        self.position = found.unwrap_or(0);
+        let same_track = found.is_some() && session.elapsed > 0;
         self.elapsed = if same_track { session.elapsed } else { 0 };
         self.resume_at = same_track.then_some(session.elapsed);
         self.shuffle = session.shuffle;
@@ -2558,14 +2626,16 @@ impl Shell {
         cx.notify();
     }
 
-    /// Play a set of tracks in random order, starting from a random one.
+    /// Mix a set of tracks once and play them in that order. The shuffle mode
+    /// is left off: it would pick another track each time, whatever the queue
+    /// shows as next.
     fn shuffle_all(&mut self, tracks: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
         if tracks.is_empty() {
             return;
         }
-        self.shuffle = true;
-        let start = self.random(tracks.len());
-        self.play(tracks, start, window, cx);
+        self.shuffle = false;
+        let tracks = mixed(tracks, |below| self.random(below));
+        self.play(tracks, 0, window, cx);
     }
 
     /// Queue every track of a set that isn't in the queue yet, keeping what
@@ -2944,6 +3014,7 @@ impl Shell {
 
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
+        self.momentum.stop();
         self.page_scroll.set_offset(point(px(0.), px(0.)));
         self.recent_scroll.set_offset(point(px(0.), px(0.)));
         self.confirm_remove = None;
@@ -3122,8 +3193,23 @@ impl Shell {
             )
             .into_any_element(),
             _ if self.library.tracks.is_empty() => {
-                let syncing = self.status.values().any(|s| matches!(s, Status::Syncing));
-                if syncing {
+                let syncing = self.enabled_sources().any(|s| matches!(self.status.get(&s.id), Some(Status::Syncing)));
+                if self.enabled_sources().next().is_none() {
+                    empty_state(
+                        Lucide::EyeOff,
+                        "Your sources are switched off",
+                        "Switch one on to see its songs again.",
+                        p,
+                    )
+                    .child(
+                        Button::new("go-sources")
+                            .primary()
+                            .rounded(ButtonRounded::Size(px(20.)))
+                            .label("Open Sources")
+                            .on_click(cx.listener(|this, _, window, cx| this.go(View::Sources, window, cx))),
+                    )
+                    .into_any_element()
+                } else if syncing {
                     empty_state(Lucide::Disc3, "Reading your library…", "This can take a while the first time.", p)
                         .into_any_element()
                 } else {
@@ -3166,19 +3252,26 @@ impl Shell {
             self.visual_drift = drifted(self.visual_drift, seconds, energy);
         }
         // Mono means no colour at all, so there the theme's grey is used.
-        let stops = if self.cover_colours.is_empty() || self.settings.color_style == ColorStyle::Mono {
+        let (mono, dark) = (self.settings.color_style == ColorStyle::Mono, Theme::global(cx).is_dark());
+        let accent = self.cover_accent.filter(|_| !mono).map_or(p.primary, |c| material::as_seen(c, dark));
+        if self.accent_key.replace(accent) != Some(accent) {
+            self.accent.aim(vec![accent]);
+        }
+        let stops = if self.cover_colours.is_empty() || mono {
             material::theme_colours(p.primary)
         } else {
             self.cover_colours.clone()
         };
-        let key = Some((stops, Theme::global(cx).is_dark()));
+        let key = Some((stops, dark));
         if self.flow_key != key {
             if let Some((stops, dark)) = &key {
                 self.flow.aim(material::flow_through(stops, *dark));
             }
             self.flow_key = key;
         }
-        self.flow.step(Duration::from_secs_f32(seconds.min(0.1)));
+        for colours in [&mut self.flow, &mut self.accent] {
+            colours.step(Duration::from_secs_f32(seconds.min(0.1)));
+        }
     }
 
     /// The seek bar of the now-playing page and the bottom bar, in the colours
@@ -4169,6 +4262,8 @@ impl Shell {
                 let turn = self.visual_turn;
                 let ink = if self.settings.visual_gradient && has_flow(style) {
                     Ink::Flow { colours: self.flow.shown().clone(), drift: self.visual_drift }
+                } else if style == Visualizer::Wave {
+                    Ink::Single(self.accent.shown().first().copied().unwrap_or(p.primary))
                 } else {
                     Ink::Single(p.primary)
                 };
@@ -5041,7 +5136,7 @@ impl Shell {
                 v_flex().gap_1().child(headline("Home")).child(
                     div().text_sm().text_color(p.on_surface_variant).child(format!(
                         "{} · {} · {}",
-                        plural(self.sources.len(), "source"),
+                        plural(self.enabled_sources().count(), "source"),
                         plural(lib.albums.len(), "album"),
                         plural(lib.tracks.len(), "track"),
                     )),
@@ -5517,7 +5612,7 @@ impl Shell {
             AlbumSort::Artist => 2,
         };
         let chips: Vec<_> = std::iter::once((None, "All sources".to_string()))
-            .chain(self.sources.iter().map(|s| (Some(s.id.clone()), s.label().to_string())))
+            .chain(self.enabled_sources().map(|s| (Some(s.id.clone()), s.label().to_string())))
             .enumerate()
             .map(|(n, (id, label))| {
                 let selected = self.source_filter == id;
@@ -5938,6 +6033,7 @@ impl Shell {
         let icon = if matches!(source.kind, SourceKind::Local { .. }) { Lucide::HardDrive } else { Lucide::Server };
         let count = self.synced.get(&id).map(|t| t.len());
         let (state, failed) = match self.status.get(&id) {
+            _ if !source.enabled => (count.map_or("Off".into(), |n| format!("{} hidden", plural(n, "track"))), false),
             Some(Status::Syncing) => ("Syncing…".to_string(), false),
             Some(Status::Failed(err)) => (err.clone(), true),
             Some(Status::Ready) | None => (count.map(|n| plural(n, "track")).unwrap_or_default(), false),
@@ -5970,6 +6066,7 @@ impl Shell {
                 v_flex()
                     .flex_1()
                     .min_w_0()
+                    .when(!source.enabled, |d| d.opacity(0.6))
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(source.label()))
                     .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(source.location()))
                     .when(failed, |d| d.child(div().text_xs().text_color(p.error).child(state.clone()))),
@@ -5980,20 +6077,29 @@ impl Shell {
                     .ghost()
                     .rounded(ButtonRounded::Size(px(20.)))
                     .label("Rescan")
-                    .disabled(syncing)
+                    .disabled(syncing || !source.enabled)
                     .on_click(cx.listener({
                         let source = source.clone();
                         move |this, _, _, cx| this.sync(source.clone(), cx)
                     })),
             )
-            .child(remove.on_click(cx.listener(move |this, _, _, cx| {
-                if this.confirm_remove.as_deref() == Some(id.as_str()) {
-                    this.remove_source(&id, cx);
-                } else {
-                    this.confirm_remove = Some(id.clone());
+            .child(remove.on_click(cx.listener({
+                let id = id.clone();
+                move |this, _, window, cx| {
+                    if this.confirm_remove.as_deref() == Some(id.as_str()) {
+                        this.remove_source(&id, window, cx);
+                    } else {
+                        this.confirm_remove = Some(id.clone());
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             })))
+            .child(
+                Switch::new(SharedString::from(format!("enable-{id}")))
+                    .checked(source.enabled)
+                    .accessibility_label(format!("Show songs from {} {}", source.label(), source.location()))
+                    .on_click(cx.listener(move |this, on: &bool, window, cx| this.enable_source(&id, *on, window, cx))),
+            )
     }
 
     // ---- Now playing ---------------------------------------------------
@@ -6487,6 +6593,8 @@ impl Render for Shell {
             .size_full()
             .bg(p.surface_container)
             .text_color(p.on_surface)
+            // First, so that it sees scrolling before the lists do.
+            .child(self.momentum.catcher())
             .children(title)
             .children(main)
             .children(bar)
@@ -6716,8 +6824,7 @@ fn paint_visualizer(
             let mid = top + height / 2.;
             let rest = Bounds::new(at(left, mid - 0.5), size(px(width), px(1.)));
             window.paint_quad(fill(rest, p.outline_variant));
-            let colours = [p.primary, p.on_surface_variant, p.primary];
-            for (n, (layer, wave)) in WAVE_LAYERS.iter().zip(levels.chunks(WAVE_POINTS)).enumerate().rev() {
+            for (layer, wave) in WAVE_LAYERS.iter().zip(levels.chunks(WAVE_POINTS)).rev() {
                 let mut line = PathBuilder::stroke(px(layer.stroke));
                 for (i, value) in wave.iter().enumerate() {
                     let x = left + width * i as f32 / (wave.len() - 1).max(1) as f32;
@@ -6725,7 +6832,7 @@ fn paint_visualizer(
                     if i == 0 { line.move_to(to) } else { line.line_to(to) }
                 }
                 if let Ok(path) = line.build() {
-                    window.paint_path(path, colours[n % colours.len()].opacity(layer.opacity));
+                    window.paint_path(path, ink.at(0.5).opacity(layer.opacity));
                 }
             }
         }
@@ -7017,6 +7124,49 @@ fn seek_redraw(every_frame: bool, width: f32, secs: u32, speed: f32) -> Option<D
     Some(Duration::from_secs_f32(wait))
 }
 
+/// Where things are in a queue that some tracks were taken out of.
+#[derive(Debug, PartialEq)]
+struct Thinned {
+    /// The playing track, or the one after it if that was taken out. Can be
+    /// past the end when nothing follows.
+    position: usize,
+    /// Whether the playing track was taken out.
+    playing_went: bool,
+    lined_up: Option<usize>,
+}
+
+/// Take the tracks that `gone` picks out of a queue. `lined_up` has already
+/// been handed to the player to follow the one at `position`, so it stays
+/// for as long as that one does. `None` when nothing had to go.
+fn thin_out<T>(
+    queue: &mut Vec<T>,
+    position: usize,
+    lined_up: Option<usize>,
+    gone: impl Fn(&T) -> bool,
+) -> Option<Thinned> {
+    let playing_went = queue.get(position).is_some_and(&gone);
+    let lined_up = lined_up.filter(|_| !playing_went);
+    let stays: Vec<bool> = queue.iter().enumerate().map(|(n, item)| lined_up == Some(n) || !gone(item)).collect();
+    if stays.iter().all(|stays| *stays) {
+        return None;
+    }
+    // A place moves up by as many as went before it.
+    let moved = |place: usize| stays.iter().take(place).filter(|stays| **stays).count();
+    let thinned = Thinned { position: moved(position), playing_went, lined_up: lined_up.map(moved) };
+    let mut each = stays.iter();
+    queue.retain(|_| each.next().is_some_and(|stays| *stays));
+    Some(thinned)
+}
+
+/// `items` in a random order. `random` gives a number below the one it gets.
+fn mixed<T>(mut items: Vec<T>, mut random: impl FnMut(usize) -> usize) -> Vec<T> {
+    // From the end, swap each with one of those not placed yet, or itself.
+    for last in (1..items.len()).rev() {
+        items.swap(last, random(last + 1));
+    }
+    items
+}
+
 /// How far the flowing colours have moved, in turns, `seconds` after `drift`.
 /// `energy` is how lively the music is, 0..=1.
 fn drifted(drift: f32, seconds: f32, energy: f32) -> f32 {
@@ -7034,7 +7184,59 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
-    use super::{Duration, QUIET_ENERGY, colour_pieces, drifted, seek_redraw};
+    use super::{Duration, QUIET_ENERGY, colour_pieces, drifted, mixed, seek_redraw, thin_out, Thinned};
+
+    #[test]
+    fn a_hidden_sources_songs_leave_the_queue() {
+        // Capitals are from the source that gets switched off.
+        let thinned = |queue: &str, position, lined_up| {
+            let mut queue: Vec<char> = queue.chars().collect();
+            let result = thin_out(&mut queue, position, lined_up, |c| c.is_uppercase());
+            (queue.into_iter().collect::<String>(), result)
+        };
+        let at = |position, playing_went, lined_up| Some(Thinned { position, playing_went, lined_up });
+        assert_eq!(thinned("abc", 1, Some(2)), ("abc".into(), None), "nothing to do");
+        assert_eq!(thinned("", 0, None), ("".into(), None));
+        // The playing song goes on, wherever it ends up.
+        assert_eq!(thinned("AbCdE", 3, None), ("bd".into(), at(1, false, None)));
+        // It was hidden itself: the next one left takes its place.
+        assert_eq!(thinned("aBCd", 1, None), ("ad".into(), at(1, true, None)));
+        assert_eq!(thinned("aB", 1, None), ("a".into(), at(1, true, None)), "nothing follows");
+        assert_eq!(thinned("AB", 0, Some(1)), ("".into(), at(0, true, None)));
+        // The player already holds the lined-up song.
+        assert_eq!(thinned("AbCD", 1, Some(3)), ("bD".into(), at(0, false, Some(1))));
+        assert_eq!(thinned("Abc", 1, Some(2)), ("bc".into(), at(0, false, Some(1))));
+    }
+
+    #[test]
+    fn a_mixed_list_has_every_song_once_in_any_place() {
+        // A repeatable stand-in for the player's random numbers.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let songs: Vec<usize> = (0..200).collect();
+        let first = mixed(songs.clone(), &mut random);
+        let mut sorted = first.clone();
+        sorted.sort();
+        assert_eq!(sorted, songs, "nothing missing, nothing twice");
+        assert_ne!(first, songs);
+        assert_ne!(mixed(songs, &mut random), first, "another order the next time");
+
+        // Of three songs, each comes first, second and last about equally often.
+        let mut places = [[0; 3]; 3];
+        for _ in 0..3000 {
+            for (place, song) in mixed(vec![0, 1, 2], &mut random).into_iter().enumerate() {
+                places[song][place] += 1;
+            }
+        }
+        assert!(places.iter().flatten().all(|times| (850..1150).contains(times)), "{places:?}");
+        assert!(mixed(Vec::<usize>::new(), &mut random).is_empty());
+        assert_eq!(mixed(vec![7], &mut random), [7]);
+    }
 
     #[test]
     fn colours_go_once_around_in_about_ten_seconds() {

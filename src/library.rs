@@ -475,6 +475,17 @@ pub fn current_lyric(lines: &[LyricLine], position: f32) -> Option<usize> {
     lines.iter().rposition(|l| l.at.is_some_and(|at| at <= position))
 }
 
+/// Where a lyrics view should scroll to: a line, or the top (`Some(None)`).
+/// `None` when it can stay as it is. `shown` is where it last went, if anywhere.
+pub fn lyric_move(lines: &[LyricLine], position: f32, shown: Option<Option<usize>>) -> Option<Option<usize>> {
+    // Lyrics without times can't be followed: whoever reads them scrolls.
+    if lines.iter().all(|line| line.at.is_none()) {
+        return None;
+    }
+    let now = current_lyric(lines, position);
+    (shown != Some(now)).then_some(now)
+}
+
 /// When the first line after `position` starts, for timed lyrics.
 pub fn next_lyric_at(lines: &[LyricLine], position: f32) -> Option<f32> {
     lines.iter().filter_map(|l| l.at).find(|at| *at > position)
@@ -500,6 +511,22 @@ pub fn hue_of(name: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_rest_at_the_top_until_the_first_line() {
+        let line = |at| LyricLine { at, text: String::new() };
+        let timed = [line(Some(14.)), line(Some(20.)), line(Some(90.))];
+        assert_eq!(lyric_move(&timed, 0., None), Some(None), "a new song starts at the top");
+        assert_eq!(lyric_move(&timed, 1., Some(None)), None, "and stays there");
+        assert_eq!(lyric_move(&timed, 15., Some(None)), Some(Some(0)));
+        assert_eq!(lyric_move(&timed, 16., Some(Some(0))), None);
+        assert_eq!(lyric_move(&timed, 21., Some(Some(0))), Some(Some(1)));
+        // Back to before the first line, by seeking or starting over.
+        assert_eq!(lyric_move(&timed, 2., Some(Some(2))), Some(None));
+        // Without times there is nothing to follow, so whoever reads is left alone.
+        let plain = [line(None), line(None)];
+        assert_eq!(lyric_move(&plain, 30., None), None);
+    }
 
     #[test]
     fn finds_when_the_next_line_starts() {
