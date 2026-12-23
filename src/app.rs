@@ -1340,6 +1340,15 @@ impl Shell {
         .detach();
     }
 
+    /// Look for the playing track's lyrics again, though none were found lately.
+    fn look_again(&mut self, cx: &mut Context<Self>) {
+        if let Some(track) = self.current() {
+            sources::forget_missing_lyrics(track);
+        }
+        self.load_lyrics(cx);
+        cx.notify();
+    }
+
     /// Fetch the playing track's lyrics in the background.
     fn load_lyrics(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.current().cloned() else { return };
@@ -3669,8 +3678,17 @@ impl Shell {
                         .label(label)
                         .on_click(cx.listener(move |this, _, _, cx| this.choose_lyrics(choice, cx)))
                 });
-                let actions = (swap.is_some() || translate.is_some())
-                    .then(|| h_flex().flex_none().gap_2().children(swap).children(translate).into_any_element());
+                // Lyrics may have been added since, or the lookup may work now.
+                let again = matches!(self.lyrics, Lyrics::Missing | Lyrics::Failed).then(|| {
+                    Button::new("look-again")
+                        .outline()
+                        .rounded(ButtonRounded::Size(px(20.)))
+                        .label("Look again")
+                        .on_click(cx.listener(|this, _, _, cx| this.look_again(cx)))
+                });
+                let actions = (swap.is_some() || translate.is_some() || again.is_some()).then(|| {
+                    h_flex().flex_none().gap_2().children(swap).children(translate).children(again).into_any_element()
+                });
                 Some(panel_frame("Lyrics", detail.to_string(), actions, p).child(body))
             }
         };

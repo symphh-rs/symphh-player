@@ -85,7 +85,7 @@ fn lyrics_cache(track: &Track, kind: &str) -> Result<PathBuf> {
 }
 
 /// How long a "this track has no lyrics" answer is trusted before asking again.
-const NO_LYRICS_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+const NO_LYRICS_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// File extension marking such an answer. Change it when the lookup gets
 /// better at finding songs, so that earlier misses are asked again.
@@ -110,7 +110,7 @@ pub struct FoundLyrics {
 }
 
 /// Read a cached answer, or work it out with `fetch` and remember it. A
-/// "nothing there" answer is remembered for a week too; a failure is not.
+/// "nothing there" answer is remembered for a day too; a failure is not.
 fn remembered(track: &Track, kind: &str, fetch: impl FnOnce() -> Result<Option<String>>) -> Result<Option<String>> {
     let cache = lyrics_cache(track, kind).ok();
     if let Some(text) = cache.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
@@ -140,6 +140,16 @@ fn remembered(track: &Track, kind: &str, fetch: impl FnOnce() -> Result<Option<S
         _ => {}
     }
     Ok(found)
+}
+
+/// Forget that a track had no lyrics, so that the next lookup really asks
+/// again. Lyrics that were found stay.
+pub fn forget_missing_lyrics(track: &Track) {
+    for kind in ["own", "online"] {
+        if let Ok(path) = lyrics_cache(track, kind) {
+            let _ = std::fs::remove_file(path.with_extension(NO_LYRICS_MARK));
+        }
+    }
 }
 
 /// A track's lyrics from LRCLIB, asked once and then remembered.
@@ -548,6 +558,26 @@ mod tests {
         assert_eq!(parse_iso8601("2000-02-29T00:00:00Z"), Some(951782400));
         assert_eq!(parse_iso8601("2024-03-01T12:00:00.0000000Z"), Some(1709294400));
         assert_eq!(parse_iso8601("garbage"), None);
+    }
+
+    #[test]
+    fn missing_lyrics_are_asked_for_again_on_request() {
+        let track: Track = serde_json::from_value(serde_json::json!({
+            "source_id": format!("lyrics-test-{}", std::process::id()), "locator": {"Subsonic": "1"},
+            "title": "", "artist": "", "album": "", "album_artist": "",
+            "disc": 1, "number": 1, "secs": 0, "added": 0, "cover": null, "cover_id": null,
+        }))
+        .unwrap();
+        let ask = |reply: Option<&str>| remembered(&track, "online", || Ok(reply.map(str::to_string))).unwrap();
+        assert_eq!(ask(None), None);
+        // Remembered as missing, though it is there by now.
+        assert_eq!(ask(Some("made up")), None);
+        forget_missing_lyrics(&track);
+        assert_eq!(ask(Some("made up")).as_deref(), Some("made up"));
+        // Found lyrics are not forgotten.
+        forget_missing_lyrics(&track);
+        assert_eq!(ask(None).as_deref(), Some("made up"));
+        std::fs::remove_file(lyrics_cache(&track, "online").unwrap()).unwrap();
     }
 
     #[test]
