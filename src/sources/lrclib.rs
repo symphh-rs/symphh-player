@@ -181,8 +181,12 @@ pub(super) fn in_original_script(text: &str) -> bool {
 /// Whether lyrics might be a romanised copy: in Latin letters, and not
 /// clearly English. Spanish and the like can't be told apart from one here.
 pub fn may_be_romanised(text: &str) -> bool {
+    !in_original_script(text) && !is_english(text)
+}
+
+fn is_english(text: &str) -> bool {
     let lines: Vec<String> = crate::library::parse_lyrics(text).into_iter().map(|l| l.text).collect();
-    !in_original_script(text) && !super::translate::is_clearly_english(&lines)
+    super::translate::is_clearly_english(&lines)
 }
 
 /// The best match among versions of one song, in its original script when
@@ -236,8 +240,8 @@ pub fn lyrics(title: &str, artist: &str, album: &str, secs: u32) -> Result<Optio
     by_any_name(title, artist, album, secs, get)
 }
 
-/// [`look_up`], and when the database lacks the song, again under the title it
-/// has where it comes from.
+/// [`look_up`], and when that gives no timed lyrics, again under the title the
+/// song has where it comes from.
 fn by_any_name(
     title: &str,
     artist: &str,
@@ -246,16 +250,24 @@ fn by_any_name(
     fetch: impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<Option<String>> {
     let found = look_up(title, artist, album, secs, &fetch)?;
-    if found.is_some() {
+    // A song in English has no other title to look under.
+    if found.as_deref().is_some_and(|text| super::is_timed(text) || is_english(text)) {
         return Ok(found);
     }
     // LRCLIB has answered, so a refusal here only means no other name.
-    let Ok(Some(original)) = super::original::name(title, artist, secs, &fetch) else { return Ok(None) };
-    let found = look_up(&original.title, &original.artist, album, secs, &fetch)?;
-    if found.is_some() || same(&original.artist, artist) {
-        return Ok(found);
-    }
-    look_up(&original.title, artist, album, secs, &fetch)
+    let Ok(Some(original)) = super::original::name(title, artist, secs, &fetch) else { return Ok(found) };
+    let elsewhere = || {
+        let there = look_up(&original.title, &original.artist, album, secs, &fetch)?;
+        if there.is_some() || same(&original.artist, artist) {
+            return Ok(there);
+        }
+        look_up(&original.title, artist, album, secs, &fetch)
+    };
+    let Some(mine) = found else { return elsewhere() };
+    // Line times are worth switching for, unless they come romanised.
+    let timed = elsewhere().ok().flatten();
+    let timed = timed.filter(|t| super::is_timed(t) && (in_original_script(t) || !in_original_script(&mine)));
+    Ok(Some(timed.unwrap_or(mine)))
 }
 
 /// [`lyrics`], with the request left to `fetch`.
@@ -671,18 +683,39 @@ mod tests {
     }
 
     #[test]
-    fn asks_apple_only_when_lrclib_has_nothing() {
-        let rows = [("Falling Star", "Hana", 200, ORIGINAL)];
+    fn asks_apple_only_when_lrclib_has_no_timed_lyrics() {
+        let timed = "[00:01.00]made up";
+        let rows = [("Falling Star", "Hana", 200, timed)];
         let found = by_any_name("Falling Star", "Hana", "Album", 200, |url| {
             assert!(!url.contains("apple"), "{url}");
             database(&rows, url)
         });
-        assert_eq!(found.unwrap().as_deref(), Some(ORIGINAL));
+        assert_eq!(found.unwrap().as_deref(), Some(timed));
         // Apple failing is no worse than Apple not knowing the song.
         let found = by_any_name("Falling Star", "Hana", "Album", 200, |url| match url.contains("apple") {
             true => anyhow::bail!("refused"),
             false => database(&[], url),
         });
         assert_eq!(found.unwrap(), None);
+    }
+
+    #[test]
+    fn prefers_timed_lyrics_under_the_original_title() {
+        let ask = |rows: &[(&str, &str, u32, &str)]| {
+            by_any_name("Falling Star", "Hana", "Album", 200, |url| everywhere(rows, url)).unwrap()
+        };
+        let timed = "[00:01.00]遠い空に星が光る\n[00:05.00]僕は一人で歩いて行く";
+        let here = ("Falling Star", "Hana", 200, ORIGINAL);
+        assert_eq!(ask(&[here, ("流れる星", "花", 200, timed)]).as_deref(), Some(timed));
+        // Nothing gained from another untimed copy, or a romanised one.
+        assert_eq!(ask(&[here, ("流れる星", "花", 200, "別の言葉")]).as_deref(), Some(ORIGINAL));
+        let romanised = "[00:01.00]tooi sora ni hoshi ga hikaru\n[00:05.00]boku wa hitori de aruite iku";
+        assert_eq!(ask(&[here, ("流れる星", "花", 200, romanised)]).as_deref(), Some(ORIGINAL));
+        // Failing to look further does not lose what there is.
+        let found = by_any_name("Falling Star", "Hana", "Album", 200, |url| match url.contains("%E6") {
+            true => anyhow::bail!("offline"),
+            false => everywhere(&[here], url),
+        });
+        assert_eq!(found.unwrap().as_deref(), Some(ORIGINAL));
     }
 }

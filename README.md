@@ -103,9 +103,9 @@ With **Settings → Library → Fetch missing lyrics and covers** (on by default
 
 - [lrclib.net](https://lrclib.net) for lyrics, sending a track's title,
   artist, album and length.
-- [Apple's music catalogue](https://itunes.apple.com), when lrclib.net does
-  not have the song, for its original title if yours is a translated one.
-  Sends the title and artist.
+- [Apple's music catalogue](https://itunes.apple.com), when lrclib.net has
+  no timed lyrics for the song, for its original title if yours is a
+  translated one. Sends the title and artist.
 - [MusicBrainz](https://musicbrainz.org) and the
   [Cover Art Archive](https://coverartarchive.org) for album covers, sending
   an album's artist and title.

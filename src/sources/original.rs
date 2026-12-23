@@ -55,7 +55,7 @@ pub(super) fn name(
     let abroad = songs(&format!("{BASE}/search?term={term}&entity=song&limit=10&country=US"))?
         .into_iter()
         .filter(|song| same(&without_guest(&song.track_name), &short_title))
-        .filter(|song| artists.iter().any(|artist| credits(&song.artist_name, artist)))
+        .filter(|song| artists.iter().any(|artist| credits(&song.artist_name, artist) || swapped(&song.artist_name, artist)))
         .filter(|song| off_by(song) <= 5000)
         .min_by_key(off_by);
     let Some(abroad) = abroad else { return Ok(None) };
@@ -67,6 +67,12 @@ pub(super) fn name(
     Ok(home
         .filter(|song| !song.track_name.is_empty() && !same(&song.track_name, &abroad.track_name))
         .map(|song| Name { title: song.track_name, artist: song.artist_name }))
+}
+
+/// Whether two names differ only in which part comes first: "Hana Mori" and
+/// "MORI HANA".
+fn swapped(a: &str, b: &str) -> bool {
+    b.trim().split_once(' ').is_some_and(|(first, last)| same(a, &format!("{last} {first}")))
 }
 
 /// The country whose shop has a song's original title, going by its genre.
@@ -145,5 +151,12 @@ mod tests {
         assert_eq!(country("Cantopop/HK-Pop"), "HK");
         assert_eq!(country("J-Pop"), "JP");
         assert_eq!(country("Anime"), "JP");
+    }
+
+    #[test]
+    fn family_name_may_come_first() {
+        let swapped = |url: &str| Ok(shop(url)?.map(|body| body.replace("HANA", "MORI HANA")));
+        assert!(name("Falling Star", "Hana Mori", 200, swapped).unwrap().is_some());
+        assert_eq!(name("Falling Star", "Hana Mori Trio", 200, swapped).unwrap(), None);
     }
 }
