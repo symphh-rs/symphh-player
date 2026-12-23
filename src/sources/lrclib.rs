@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 use serde::Deserialize;
 
 use super::subsonic::encode;
-use crate::library::fold;
+use crate::library::{fold, runs_past, words};
 
 const BASE: &str = "https://lrclib.net/api";
 
@@ -27,6 +27,21 @@ struct Entry {
 impl Entry {
     fn title(&self) -> &str {
         self.track_name.as_deref().unwrap_or_default()
+    }
+
+    /// Whether the line times are those of a longer version than a song of
+    /// this length. People file one version's lyrics under another, and the
+    /// entry's own length does not show it.
+    fn mistimed(&self, secs: u32) -> bool {
+        self.synced_lyrics.as_deref().is_some_and(|text| runs_past(text, secs))
+    }
+
+    /// The entry with only its words left when its line times are wrong.
+    fn for_length(mut self, secs: u32) -> Self {
+        if self.mistimed(secs) {
+            self.plain_lyrics = self.synced_lyrics.take().map(|text| words(&text));
+        }
+        self
     }
 
     /// Timed lyrics when there are any, else plain ones.
@@ -193,7 +208,7 @@ fn is_english(text: &str) -> bool {
 /// the first choice may be a romanised copy. At least half the versions have
 /// to be in that script: one alone among many is somebody's translation.
 fn best(entries: Vec<Entry>, secs: u32) -> Option<String> {
-    let fitting: Vec<Entry> = entries.into_iter().filter(|e| fits(e, secs)).collect();
+    let fitting: Vec<Entry> = entries.into_iter().filter(|e| fits(e, secs)).map(|e| e.for_length(secs)).collect();
     let first = pick(fitting.clone(), secs)?;
     if !may_be_romanised(&first) {
         return Some(first);
@@ -338,11 +353,15 @@ fn by_lead_artist(
         let can_ask = (1..=3600).contains(&secs);
         let reply = if can_ask { fetch(&format!("{any_album}&album_name={}", encode(album)))? } else { None };
         let missed = can_ask && reply.is_none();
-        let mut romanised = None;
+        // Lyrics the search may have better ones for: in the original script,
+        // or with line times that are this recording's.
+        let mut doubtful = None;
+        let mut mistimed = false;
         if let Some(body) = reply {
             let entry: Entry = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
-            match entry.text() {
-                Some(text) if may_be_romanised(&text) => romanised = Some(text),
+            mistimed = entry.mistimed(secs);
+            match entry.for_length(secs).text() {
+                Some(text) if mistimed || may_be_romanised(&text) => doubtful = Some(text),
                 Some(text) => return Ok(Some(text)),
                 None => {}
             }
@@ -351,10 +370,10 @@ fn by_lead_artist(
             let entries = body.map(|body| serde_json::from_str::<Vec<Entry>>(&body)).transpose();
             Ok(entries.context("reading LRCLIB's reply")?.unwrap_or_default())
         });
-        let entries = match (searched, &romanised) {
+        let entries = match (searched, &doubtful) {
             (Ok(entries), _) => entries,
             // What there is already will do.
-            (Err(_), Some(_)) => return Ok(romanised),
+            (Err(_), Some(_)) => return Ok(doubtful),
             (Err(err), None) => return Err(err),
         };
         // The search finds its words anywhere in a name, so "Love" brings up
@@ -366,8 +385,13 @@ fn by_lead_artist(
             .partition(|e| same(&without_guest(e.title()), &short_title));
         let others = others.into_iter().filter(|e| same(bare(e.title()), &short_title)).collect();
         let found = best(exact, secs).or_else(|| best(others, secs));
-        let found = match romanised {
-            Some(mine) => Some(found.filter(|t| in_original_script(t) && keeps_timing(&mine, t)).unwrap_or(mine)),
+        let better = |mine: &str, text: &str| {
+            let original = in_original_script(text);
+            (original && keeps_timing(mine, text))
+                || (mistimed && super::is_timed(text) && (original || !in_original_script(mine)))
+        };
+        let found = match doubtful {
+            Some(mine) => Some(found.filter(|text| better(&mine, text)).unwrap_or(mine)),
             None => found,
         };
         if found.is_some() {
@@ -376,7 +400,7 @@ fn by_lead_artist(
         // It may be filed under another album, and too new for the search.
         if missed && let Some(body) = fetch(&any_album)? {
             let entry: Entry = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
-            if let Some(text) = entry.text() {
+            if let Some(text) = entry.for_length(secs).text() {
                 return Ok(Some(text));
             }
         }
@@ -717,5 +741,34 @@ mod tests {
             false => everywhere(&[here], url),
         });
         assert_eq!(found.unwrap().as_deref(), Some(ORIGINAL));
+    }
+
+    /// LRCLIB with one entry for the exact lookup and any number for the search.
+    fn timed_reply(exact: Option<&str>, search: &[&str], url: &str) -> Result<Option<String>> {
+        let json = |text: &str| {
+            serde_json::json!({"trackName": "Song (Short Mix)", "artistName": "First", "duration": 99,
+                "syncedLyrics": text, "plainLyrics": ""})
+        };
+        if url.contains("/get?") {
+            return Ok(exact.map(|text| json(text).to_string()));
+        }
+        Ok(Some(serde_json::Value::from_iter(search.iter().map(|text| json(text))).to_string()))
+    }
+
+    #[test]
+    fn does_not_trust_times_that_outlast_the_song() {
+        // Filed under the short mix, but timed to the full song.
+        let copied = "[00:10.00]I walk alone in the night\n[02:00.00]and you are in my mind\n[04:05.79]we never said goodbye";
+        let right = "[00:05.00]I walk alone in the night\n[00:40.00]and you are in my mind";
+        let find = |exact: Option<&str>, search: &[&str]| {
+            look_up("Song (Short Mix)", "First", "Album", 98, |url| timed_reply(exact, search, url)).unwrap()
+        };
+        let words = "I walk alone in the night\nand you are in my mind\nwe never said goodbye";
+        assert_eq!(find(Some(copied), &[]).as_deref(), Some(words));
+        assert_eq!(find(None, &[copied]).as_deref(), Some(words));
+        // An entry with times that fit is better, wherever it turns up.
+        assert_eq!(find(Some(copied), &[copied, right]).as_deref(), Some(right));
+        assert_eq!(find(None, &[copied, right]).as_deref(), Some(right));
+        assert_eq!(find(Some(right), &[copied]).as_deref(), Some(right));
     }
 }

@@ -411,6 +411,21 @@ pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
     lines
 }
 
+/// Whether timed lyrics go on after a song of this length has ended, which
+/// means they were timed to a longer version of it.
+pub fn runs_past(text: &str, secs: u32) -> bool {
+    // Lengths are rounded, and a single line far out is usually a credit.
+    let end = secs as f32 + 2.;
+    let late = |line: &LyricLine| !line.text.is_empty() && line.at.is_some_and(|at| at > end);
+    secs > 0 && parse_lyrics(text).iter().filter(|line| late(line)).count() > 1
+}
+
+/// Lyrics without their line times.
+pub fn words(text: &str) -> String {
+    let lines: Vec<String> = parse_lyrics(text).into_iter().map(|line| line.text).collect();
+    lines.join("\n")
+}
+
 /// `mm:ss`, `mm:ss.xx` or `hh:mm:ss.xx` to seconds.
 fn parse_stamp(tag: &str) -> Option<f32> {
     let mut total = 0.;
@@ -697,5 +712,25 @@ mod tests {
         assert_eq!(format_time(0), "0:00");
         assert_eq!(format_time(214), "3:34");
         assert_eq!(format_time(3723), "1:02:03");
+    }
+
+    #[test]
+    fn notices_lyrics_that_outlast_the_song() {
+        let text = "[00:10.00]one\n[01:30.00]two\n[02:00.00]three\n[04:05.79]four";
+        assert!(runs_past(text, 98));
+        assert!(!runs_past(text, 252));
+        // Rounded lengths, and lines with nothing to sing.
+        assert!(!runs_past("[01:38.50]one\n[01:39.90]two\n[02:30.00]\n[02:40.00]", 98));
+        // One line out there is a credit, not another version.
+        assert!(!runs_past("[00:10.00]one\n[99:59.00]typed in by someone", 98));
+        // Nothing to compare.
+        assert!(!runs_past(text, 0));
+        assert!(!runs_past("one\ntwo", 98));
+    }
+
+    #[test]
+    fn takes_the_times_off_lyrics() {
+        assert_eq!(words("[ti:Song]\n[00:05.00]two\n[00:01.00][00:09.00]one\n[00:07.00]"), "one\ntwo\n\none");
+        assert_eq!(words("one\ntwo"), "one\ntwo");
     }
 }

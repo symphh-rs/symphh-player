@@ -153,15 +153,15 @@ pub fn forget_missing_lyrics(track: &Track) {
     }
 }
 
-/// A track's lyrics from LRCLIB, asked once and then remembered.
-fn online_lyrics(track: &Track) -> Result<Option<String>> {
+/// A track's lyrics from LRCLIB, asked with `look_up` once and then remembered.
+fn online_lyrics(track: &Track, look_up: impl Fn() -> Result<Option<String>>) -> Result<Option<String>> {
     let cache = lyrics_cache(track, "online").ok();
     // Marks an answer from a lookup that prefers the original script, the
     // version with the same guests, and timed lyrics under the song's original
     // title. One saved before it did may be worse, so that is asked again.
     let marker = cache.as_ref().map(|path| path.with_extension("checked3"));
     let ask = || {
-        let found = lrclib::lyrics(&track.title, &track.artist, &track.album, track.secs)?;
+        let found = look_up()?;
         if let Some(marker) = &marker {
             let _ = std::fs::write(marker, b"");
         }
@@ -172,19 +172,25 @@ fn online_lyrics(track: &Track) -> Result<Option<String>> {
     let doubtful = |text: &str| {
         !is_timed(text) || lrclib::may_be_romanised(text) || lrclib::names_guests(&track.title, &track.artist)
     };
-    if checked || !found.as_deref().is_some_and(doubtful) {
+    // Saved before line times were compared with the song's length.
+    let mistimed = found.as_deref().is_some_and(|text| crate::library::runs_past(text, track.secs));
+    if !mistimed && (checked || !found.as_deref().is_some_and(doubtful)) {
         return Ok(found);
     }
-    match ask() {
-        Ok(Some(text)) => {
-            if let Some(path) = &cache {
-                let _ = write_atomically(path, text.as_bytes());
-            }
-            Ok(Some(text))
-        }
-        // Keep what there was.
-        _ => Ok(found),
+    let found = found.map(|text| for_length(text, track.secs));
+    let Ok(better) = ask() else { return Ok(found) };
+    // Keep what there was when there is nothing better.
+    let text = better.or(found);
+    if let (Some(path), Some(text)) = (&cache, &text) {
+        let _ = write_atomically(path, text.as_bytes());
     }
+    Ok(text)
+}
+
+/// Lyrics with only their words left when they are timed to a longer version
+/// than a song of this length.
+fn for_length(text: String, secs: u32) -> String {
+    if crate::library::runs_past(&text, secs) { crate::library::words(&text) } else { text }
 }
 
 /// Lyrics for a track, or `None` if there are none.
@@ -215,9 +221,11 @@ pub fn lyrics(
         }
         _ => None,
     };
+    let provided = provided.map(|text| for_length(text, track.secs));
     let has_own = provided.is_some();
     let from_online = || {
-        match online_lyrics(track) {
+        let look_up = || lrclib::lyrics(&track.title, &track.artist, &track.album, track.secs);
+        match online_lyrics(track, look_up) {
             // Being offline is no reason to hide the lyrics the track has.
             Err(err) if has_own => {
                 log::warn!("online lyrics: {err:#}");
@@ -583,6 +591,53 @@ mod tests {
         forget_missing_lyrics(&track);
         assert_eq!(ask(None).as_deref(), Some("made up"));
         std::fs::remove_file(lyrics_cache(&track, "online").unwrap()).unwrap();
+    }
+
+    /// Timed to a song of over four minutes.
+    const LONGER: &str = "[00:10.00]one\n[02:00.00]two\n[04:05.79]three";
+
+    fn short_track(name: &str, locator: serde_json::Value) -> Track {
+        serde_json::from_value(serde_json::json!({
+            "source_id": format!("{name}-{}", std::process::id()), "locator": locator,
+            "title": "Song", "artist": "First", "album": "", "album_artist": "",
+            "disc": 1, "number": 1, "secs": 98, "added": 0, "cover": null, "cover_id": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn saved_lyrics_of_a_longer_version_are_asked_for_again() {
+        let track = short_track("lyrics-longer-test", serde_json::json!({"Subsonic": "1"}));
+        let path = lyrics_cache(&track, "online").unwrap();
+        std::fs::write(&path, LONGER).unwrap();
+        std::fs::write(path.with_extension("checked3"), b"").unwrap();
+        // Offline: the words will do, and the next time asks again.
+        let offline = online_lyrics(&track, || anyhow::bail!("offline")).unwrap();
+        assert_eq!(offline.as_deref(), Some("one\ntwo\nthree"));
+        let right = "[00:05.00]one\n[00:40.00]two";
+        let ask = |reply: &str| online_lyrics(&track, || Ok(Some(reply.to_string()))).unwrap();
+        assert_eq!(ask(right).as_deref(), Some(right));
+        // Asked once, then remembered.
+        assert_eq!(ask("something else").as_deref(), Some(right));
+        for file in [path.with_extension("checked3"), path] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_files_own_lyrics_lose_times_that_outlast_it() {
+        let dir = std::env::temp_dir().join(format!("symphh-longer-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("song.flac"), b"").unwrap();
+        std::fs::write(dir.join("song.lrc"), LONGER).unwrap();
+        let track = short_track("local", serde_json::json!({"File": dir.join("song.flac")}));
+        let source: SourceConfig = serde_json::from_value(serde_json::json!({
+            "id": track.source_id, "kind": {"type": "local", "path": dir},
+        }))
+        .unwrap();
+        let found = lyrics(&source, &track, false, crate::config::LyricsChoice::Auto).unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found.text, "one\ntwo\nthree");
     }
 
     #[test]
