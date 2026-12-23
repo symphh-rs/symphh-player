@@ -1,6 +1,6 @@
 [package]
 name = "symphh"
-version = "0.0.4-beta"
+version = "0.0.5-beta"
 edition = "2024"
 description = "A Material-style music player for local folders, Navidrome/Subsonic and Jellyfin"
 license = "GPL-3.0-only"
