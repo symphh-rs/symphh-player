@@ -481,11 +481,14 @@ pub struct Shell {
     /// How far the circular visualisers have turned, in radians.
     visual_turn: f32,
     /// The main colours of the playing track's cover, and the loop the
-    /// visualiser flows through. `flow_key` is what that was last made from:
+    /// visualiser and the progress bar flow through. `flow_key` is what that was last made from:
     /// the colours, and whether the theme is dark.
     cover_colours: Vec<material::Rgb>,
     flow: material::Flow,
     flow_key: Option<(Vec<material::Rgb>, bool)>,
+    /// When the colours last moved on. The visualiser and the progress bar
+    /// both see to it, whichever of them is drawn.
+    flow_frame: std::time::Instant,
     /// How far the colours have moved along, in turns.
     visual_drift: f32,
     /// Held while the visualiser shows music playing: keeps the screen from
@@ -747,6 +750,7 @@ impl Shell {
             cover_colours: Vec::new(),
             flow: material::Flow::default(),
             flow_key: None,
+            flow_frame: std::time::Instant::now(),
             visual_drift: 0.,
             awake: None,
             awake_unavailable: false,
@@ -3152,8 +3156,34 @@ impl Shell {
         }
     }
 
-    /// The seek bar of the now-playing page. The played part is a wave while
-    /// music plays (if that setting is on); click anywhere on it to seek.
+    /// Bring the flowing colours up to now: along with the music, and over to
+    /// the playing track's cover. `energy` is how lively the music is, 0..=1.
+    fn advance_flow(&mut self, energy: f32, p: Palette, cx: &App) {
+        let now = std::time::Instant::now();
+        let seconds = now.duration_since(self.flow_frame).as_secs_f32();
+        self.flow_frame = now;
+        if self.playing {
+            self.visual_drift = drifted(self.visual_drift, seconds, energy);
+        }
+        // Mono means no colour at all, so there the theme's grey is used.
+        let stops = if self.cover_colours.is_empty() || self.settings.color_style == ColorStyle::Mono {
+            material::theme_colours(p.primary)
+        } else {
+            self.cover_colours.clone()
+        };
+        let key = Some((stops, Theme::global(cx).is_dark()));
+        if self.flow_key != key {
+            if let Some((stops, dark)) = &key {
+                self.flow.aim(material::flow_through(stops, *dark));
+            }
+            self.flow_key = key;
+        }
+        self.flow.step(Duration::from_secs_f32(seconds.min(0.1)));
+    }
+
+    /// The seek bar of the now-playing page and the bottom bar, in the colours
+    /// of the cover. The played part is a wave while music plays (if that
+    /// setting is on); click anywhere on it to seek.
     fn wavy_seek(
         &self,
         id: &'static str,
@@ -3174,7 +3204,12 @@ impl Shell {
             None if secs > 0 => (position / secs as f32).clamp(0., 1.),
             None => 0.,
         };
-        let wavy = self.settings.wavy_seek;
+        let (wavy, animated) = (self.settings.wavy_seek, self.settings.animate_progress);
+        let drift = if animated { self.visual_drift } else { 0. };
+        let ink = Ink::Flow { colours: self.flow.shown().clone(), drift };
+        // The wave and the colours move with every frame; a plain bar is drawn
+        // again by `SeekBar` once it has moved.
+        let every_frame = moving && (wavy || animated) || self.flow.fading();
         let amplitude = if moving && wavy { 3.5 } else { 0. };
         // The wave travels left to right, one wavelength about every 1.4 seconds.
         let travel = self.started_at.elapsed().as_secs_f32() / 1.4 * std::f32::consts::TAU;
@@ -3203,23 +3238,34 @@ impl Shell {
                         let (left, width) = (bounds.origin.x + px(2.), bounds.size.width - px(4.));
                         let split = left + width * fraction;
 
-                        // Played part: a sine wave (flat when paused).
-                        let mut played = PathBuilder::stroke(px(4.));
-                        played.move_to(point(left, mid));
-                        let mut x = px(0.);
-                        while left + x < split {
-                            x += px(2.);
-                            let at = (left + x).min(split);
-                            let phase = f32::from(at - left) / 28. * std::f32::consts::TAU - travel;
-                            played.line_to(point(at, mid + px(phase.sin() * amplitude)));
-                        }
-                        if let Ok(path) = played.build() {
-                            window.paint_path(path, p.primary);
+                        // Played part: a sine wave (flat when paused). A path
+                        // blends between two colours at most, so it is drawn in
+                        // pieces whose round ends overlap in the same colour.
+                        const HALF: f32 = 2.;
+                        let whole = f32::from(width).max(1.);
+                        let spot = |x: f32| {
+                            let phase = x / 28. * std::f32::consts::TAU - travel;
+                            point(left + px(x), mid + px(phase.sin() * amplitude))
+                        };
+                        for (from, to) in colour_pieces(f32::from(split - left)) {
+                            let options =
+                                StrokeOptions { line_width: 2. * HALF, line_cap: LineCap::Round, ..Default::default() };
+                            let mut piece = PathBuilder::default().with_style(PathStyle::Stroke(options));
+                            piece.move_to(spot(from));
+                            let mut x = from;
+                            while x < to {
+                                x = (x + 2.).min(to);
+                                piece.line_to(spot(x));
+                            }
+                            if let Ok(path) = piece.build() {
+                                let stop = |x: f32, end| linear_color_stop(ink.at(x / whole), end);
+                                window.paint_path(path, linear_gradient(90., stop(from - HALF, 0.), stop(to + HALF, 1.)));
+                            }
                         }
 
                         // Thumb, then the part still to play.
                         let thumb = Bounds::new(point(split - px(2.), mid - px(10.)), size(px(4.), px(20.)));
-                        window.paint_quad(fill(thumb, p.primary).corner_radii(px(2.)));
+                        window.paint_quad(fill(thumb, ink.at(fraction)).corner_radii(px(2.)));
                         let rest_left = split + px(8.);
                         if rest_left < left + width {
                             let rest = Bounds::new(
@@ -3228,9 +3274,7 @@ impl Shell {
                             );
                             window.paint_quad(fill(rest, p.secondary_container).corner_radii(px(2.)));
                         }
-                        // The wave moves with every frame; a plain bar is
-                        // drawn again by `SeekBar` once it has moved.
-                        if moving && wavy {
+                        if every_frame {
                             window.request_animation_frame();
                         }
                     },
@@ -4698,13 +4742,26 @@ impl Shell {
                         p,
                     ))
                     .child(setting_row(
-                        "Wavy seek bar",
+                        "Wavy progress bar",
                         "On the now-playing page, the played part ripples while music plays.",
                         Switch::new("wavy-seek-setting")
                             .checked(self.settings.wavy_seek)
-                            .accessibility_label("Wavy seek bar")
+                            .accessibility_label("Wavy progress bar")
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
                                 this.settings.wavy_seek = *on;
+                                this.save_settings();
+                                cx.notify();
+                            })),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Animate progress bar",
+                        "The cover's colours flow along the bar while music plays. Off, they stand still.",
+                        Switch::new("animate-progress-setting")
+                            .checked(self.settings.animate_progress)
+                            .accessibility_label("Animate progress bar")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.settings.animate_progress = *on;
                                 this.save_settings();
                                 cx.notify();
                             })),
@@ -6160,6 +6217,10 @@ impl Render for SeekBar {
         let p = cx.m3();
         let place = self.place;
         let drawn = self.shell.update(cx, |shell, cx| {
+            // While the visualiser is open it moves the colours to the music.
+            if !shell.visualizer_open {
+                shell.advance_flow(QUIET_ENERGY, p, cx);
+            }
             let (id, cell) = match place {
                 SeekPlace::Page => ("page-seek", &shell.page_seek_bounds),
                 SeekPlace::Bar => ("bar-seek", &shell.bar_seek_bounds),
@@ -6167,7 +6228,8 @@ impl Render for SeekBar {
             let moving = shell.playing && !shell.loading && shell.scrub.is_none();
             let secs = shell.current().map(|t| t.secs).unwrap_or(0);
             let width = f32::from(cell.get().size.width);
-            let wait = seek_redraw(shell.settings.wavy_seek, width, secs, shell.settings.playback.speed);
+            let every_frame = shell.settings.wavy_seek || shell.settings.animate_progress;
+            let wait = seek_redraw(every_frame, width, secs, shell.settings.playback.speed);
             (shell.wavy_seek(id, cell, p, cx).into_any_element(), wait.filter(|_| moving))
         });
         let Ok((bar, wait)) = drawn else { return div().into_any_element() };
@@ -6325,23 +6387,10 @@ impl Render for Shell {
             if self.playing {
                 let energy = self.levels.iter().sum::<f32>() / self.levels.len().max(1) as f32;
                 self.visual_turn = (self.visual_turn + seconds.min(0.1) * (0.08 + 0.25 * energy)) % std::f32::consts::TAU;
-                // The colours go once around in about ten seconds.
-                self.visual_drift = (self.visual_drift + seconds.min(0.1) * (0.06 + 0.12 * energy)) % 1.;
-            }
-            // Mono means no colour at all, so there the theme's grey is used.
-            let stops = if self.cover_colours.is_empty() || self.settings.color_style == ColorStyle::Mono {
-                material::theme_colours(p.primary)
+                self.advance_flow(energy, p, cx);
             } else {
-                self.cover_colours.clone()
-            };
-            let key = Some((stops, Theme::global(cx).is_dark()));
-            if self.flow_key != key {
-                if let Some((stops, dark)) = &key {
-                    self.flow.aim(material::flow_through(stops, *dark));
-                }
-                self.flow_key = key;
+                self.advance_flow(0., p, cx);
             }
-            self.flow.step(Duration::from_secs_f32(seconds.min(0.1)));
             if !self.playing && self.levels.iter().chain(&self.wave).any(|l| l.abs() > 0.0005) {
                 window.request_animation_frame();
             }
@@ -6572,7 +6621,7 @@ fn has_flow(style: Visualizer) -> bool {
     matches!(style, Visualizer::Line | Visualizer::Ring | Visualizer::RingBands)
 }
 
-/// What the Line, Ring and Spokes visualisers are drawn with.
+/// What the Line, Ring and Spokes visualisers and the progress bar are drawn with.
 enum Ink {
     Single(Hsla),
     /// Colours that run along the shape and join up at its ends.
@@ -6951,11 +7000,14 @@ fn icon_button(id: &'static str, icon: impl Into<Icon>, tooltip: &'static str) -
     Button::new(id).ghost().rounded(ButtonRounded::Size(px(20.))).icon(icon.into()).tooltip(tooltip)
 }
 
+/// How lively the music counts as when it isn't being measured, 0..=1.
+const QUIET_ENERGY: f32 = 0.33;
+
 /// How long the seek bar can wait before it is drawn again while music plays.
 /// `None` means it is drawn with every frame of the screen, which the moving
-/// wave needs. A plain bar waits until it has moved half a pixel.
-fn seek_redraw(wavy: bool, width: f32, secs: u32, speed: f32) -> Option<Duration> {
-    if wavy {
+/// wave and colours need. A plain bar waits until it has moved half a pixel.
+fn seek_redraw(every_frame: bool, width: f32, secs: u32, speed: f32) -> Option<Duration> {
+    if every_frame {
         return None;
     }
     // The time beside the bar has to stay right too, so half a second at most.
@@ -6965,13 +7017,51 @@ fn seek_redraw(wavy: bool, width: f32, secs: u32, speed: f32) -> Option<Duration
     Some(Duration::from_secs_f32(wait))
 }
 
+/// How far the flowing colours have moved, in turns, `seconds` after `drift`.
+/// `energy` is how lively the music is, 0..=1.
+fn drifted(drift: f32, seconds: f32, energy: f32) -> f32 {
+    (drift + seconds.min(0.1) * (0.06 + 0.12 * energy)) % 1.
+}
+
+/// Where to divide `length` pixels of a line whose colour changes along it.
+fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
+    const LONGEST: f32 = 24.;
+    let pieces = (length.max(0.) / LONGEST).ceil();
+    let at = |n: f32| if n == pieces { length } else { n * LONGEST };
+    (0..pieces as usize).map(|n| (at(n as f32), at(n as f32 + 1.))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
-    use super::{Duration, seek_redraw};
+    use super::{Duration, QUIET_ENERGY, colour_pieces, drifted, seek_redraw};
 
     #[test]
-    fn a_wavy_seek_bar_follows_the_screen() {
+    fn colours_go_once_around_in_about_ten_seconds() {
+        let after = |seconds: u32| (0..seconds * 60).fold(0., |drift, _| drifted(drift, 1. / 60., QUIET_ENERGY));
+        assert!((0.4..0.6).contains(&after(5)), "{}", after(5));
+        let around = after(10);
+        assert!(around < 0.1 || around > 0.9, "{around}");
+        assert!(drifted(0., 1. / 60., 1.) > drifted(0., 1. / 60., 0.), "quicker when the music is loud");
+        assert!(drifted(0.99, 0.1, 1.) < 0.1, "it starts over, rather than growing without end");
+        // After a pause in drawing, the colours go on from where they were.
+        assert!(drifted(0., 60., 0.) < 0.05);
+    }
+
+    #[test]
+    fn a_line_is_divided_into_short_joined_pieces() {
+        for length in [3., 24., 25., 560., 1999.5] {
+            let pieces = colour_pieces(length);
+            assert_eq!(pieces.first().unwrap().0, 0.);
+            assert_eq!(pieces.last().unwrap().1, length);
+            assert!(pieces.windows(2).all(|two| two[0].1 == two[1].0), "{length}: a gap");
+            assert!(pieces.iter().all(|(from, to)| to > from && to - from <= 24.), "{length}: {pieces:?}");
+        }
+        assert!(colour_pieces(0.).is_empty(), "nothing has played yet");
+    }
+
+    #[test]
+    fn a_moving_seek_bar_follows_the_screen() {
         assert_eq!(seek_redraw(true, 560., 240, 1.), None);
     }
 

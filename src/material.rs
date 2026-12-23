@@ -246,6 +246,11 @@ impl Flow {
         self.shown = self.from.iter().zip(&self.to).map(|(a, b)| between(*a, *b, t)).collect();
     }
 
+    /// Whether new colours are still coming in.
+    pub fn fading(&self) -> bool {
+        self.done < 1.
+    }
+
     pub fn shown(&self) -> &Rc<[Hsla]> {
         &self.shown
     }
@@ -709,11 +714,14 @@ mod flow_tests {
         flow.aim(vec![first; 4]);
         flow.step(Duration::ZERO);
         assert!(apart(flow.shown()[0], first) < 0.01, "nothing to fade from yet");
+        assert!(!flow.fading());
         flow.aim(vec![second; 4]);
         flow.step(Duration::from_millis(16));
         assert!(apart(flow.shown()[0], first) < 0.2, "it starts from the old colours");
+        assert!(flow.fading(), "so it has to be drawn again");
         flow.step(Duration::from_secs(5));
         assert!(apart(flow.shown()[0], second) < 0.01, "and arrives at the new ones");
+        assert!(!flow.fading(), "and can rest");
     }
 
     #[test]

@@ -222,6 +222,8 @@ pub struct Settings {
     pub lyrics_fade: bool,
     /// Draw the played part of the seek bar as a wave.
     pub wavy_seek: bool,
+    /// Let the progress bar's colours flow along it while music plays.
+    pub animate_progress: bool,
     /// Show albums as a grid (otherwise a list).
     pub albums_grid: bool,
 }
@@ -251,6 +253,7 @@ impl Default for Settings {
             furigana: true,
             lyrics_fade: true,
             wavy_seek: true,
+            animate_progress: true,
             albums_grid: true,
         }
     }
@@ -420,6 +423,15 @@ mod tests {
         let off = Settings { visual_gradient: false, ..Settings::default() };
         let read: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!read.visual_gradient);
+    }
+
+    #[test]
+    fn the_progress_bar_is_animated_until_turned_off() {
+        let before: Settings = serde_json::from_str(r#"{"wavy_seek":false}"#).unwrap();
+        assert!(before.animate_progress, "settings saved before this choice existed");
+        let off = Settings { animate_progress: false, ..Settings::default() };
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!read.animate_progress);
     }
 
     #[test]
