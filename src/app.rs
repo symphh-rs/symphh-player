@@ -955,10 +955,10 @@ impl Shell {
             .into_iter()
             .flatten()
             .filter_map(|t| Some((t.cover_id.clone()?, t.cover.clone()?)))
-            .filter(|(_, path)| !path.exists())
             .collect();
         missing.sort();
         missing.dedup();
+        missing.retain(|(_, path)| sources::wants_cover(path));
         if missing.is_empty() {
             return;
         }
@@ -1187,13 +1187,24 @@ impl Shell {
             .iter()
             .filter(|a| a.cover.is_none() && !a.title.starts_with("Unknown") && !a.artist.starts_with("Unknown"))
             .filter_map(|a| Some((a.artist.clone(), a.title.clone(), sources::online_cover_path(&a.artist, &a.title).ok()?)))
-            .filter(|(_, _, path)| !path.exists() && !path.with_extension("none").exists())
+            .filter(|(_, _, path)| sources::wants_cover(path))
             .collect();
         if wanted.is_empty() {
             return;
         }
         cx.spawn(async move |this, cx| {
             for (artist, album, path) in wanted {
+                // The album's own server may have supplied a cover by now.
+                let needed = this.update(cx, |this, _| {
+                    (this.cover_epoch == epoch).then(|| {
+                        this.library.albums.iter().any(|a| a.cover.is_none() && a.title == album && a.artist == artist)
+                    })
+                });
+                match needed {
+                    Ok(Some(true)) => {}
+                    Ok(Some(false)) => continue,
+                    _ => return,
+                }
                 let found = cx
                     .background_executor()
                     .spawn(async move { sources::fetch_online_cover(&artist, &album, &path) })

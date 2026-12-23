@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use anyhow::{Context as _, Result};
 use serde::Deserialize;
 
 use super::subsonic::encode;
@@ -40,28 +41,42 @@ fn search_url(artist: &str, album: &str) -> String {
 }
 
 /// Ids of confident matches, best first.
-fn matches(body: &str) -> Vec<String> {
-    serde_json::from_str::<Search>(body)
-        .map(|s| s.release_groups.into_iter().filter(|g| g.score >= 90).map(|g| g.id).collect())
-        .unwrap_or_default()
+fn matches(body: &str) -> Result<Vec<String>> {
+    let search: Search = serde_json::from_str(body).context("unexpected reply from MusicBrainz")?;
+    Ok(search.release_groups.into_iter().filter(|g| g.score >= 90).map(|g| g.id).collect())
+}
+
+/// Ask for `url`, trying again when the service says it is briefly too busy
+/// (503), which MusicBrainz does often.
+fn get(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    for wait in [2, 4] {
+        match agent.get(url).call() {
+            Err(ureq::Error::StatusCode(503)) => std::thread::sleep(Duration::from_secs(wait)),
+            reply => return reply,
+        }
+    }
+    agent.get(url).call()
 }
 
 /// The front cover for an album, or `None` if no confident match has one.
-pub fn fetch(artist: &str, album: &str) -> Option<Vec<u8>> {
+/// An error means the services could not be asked, which says nothing about
+/// whether a cover exists.
+pub fn fetch(artist: &str, album: &str) -> Result<Option<Vec<u8>>> {
     let agent = agent();
-    let body = agent.get(&search_url(artist, album)).call().ok()?.body_mut().read_to_string().ok()?;
-    for id in matches(&body) {
+    let body = get(&agent, &search_url(artist, album))?.body_mut().read_to_string()?;
+    for id in matches(&body)? {
         let url = format!("https://coverartarchive.org/release-group/{id}/front-500");
-        let image = agent
-            .get(&url)
-            .call()
-            .ok()
-            .and_then(|mut r| r.body_mut().with_config().limit(16 * 1024 * 1024).read_to_vec().ok());
-        if let Some(bytes) = image.filter(|b| !b.is_empty()) {
-            return Some(bytes);
+        let bytes = match get(&agent, &url) {
+            Ok(mut reply) => reply.body_mut().with_config().limit(16 * 1024 * 1024).read_to_vec()?,
+            // This release has no front cover; the next match may.
+            Err(ureq::Error::StatusCode(404)) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if !bytes.is_empty() {
+            return Ok(Some(bytes));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -79,7 +94,16 @@ mod tests {
     #[test]
     fn keeps_only_confident_matches() {
         let body = r#"{"release-groups":[{"id":"a","score":100},{"id":"b","score":62},{"id":"c","score":90}]}"#;
-        assert_eq!(matches(body), ["a", "c"]);
-        assert!(matches("not json").is_empty());
+        assert_eq!(matches(body).unwrap(), ["a", "c"]);
+        assert!(matches(r#"{"release-groups":[]}"#).unwrap().is_empty());
+        assert!(matches("not json").is_err());
+    }
+
+    /// Asks the real services; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn finds_a_real_cover() {
+        let bytes = fetch("Daft Punk", "Discovery").unwrap().unwrap();
+        assert!(image::load_from_memory(&bytes).is_ok());
     }
 }

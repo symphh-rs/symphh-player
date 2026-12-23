@@ -52,7 +52,9 @@ pub fn sync(source: &SourceConfig) -> Result<Vec<Track>> {
     match &source.kind {
         SourceKind::Local { path } => local::scan(&source.id, path),
         SourceKind::Subsonic { url, username } => {
-            subsonic::Client::for_source(&source.id, url, username)?.all_tracks(&source.id)
+            let tracks = subsonic::Client::for_source(&source.id, url, username)?.all_tracks(&source.id)?;
+            drop_cached_placeholders(tracks.iter().filter_map(|t| t.cover.as_deref()).collect());
+            Ok(tracks)
         }
         SourceKind::Jellyfin { url, user_id, .. } => {
             jellyfin::Client::for_source(&source.id, url, user_id)?.all_tracks(&source.id)
@@ -260,8 +262,64 @@ pub fn english(
     translate::translate(&texts, language)
 }
 
+/// The pictures Navidrome sends, as if they were covers, for albums that have
+/// none: size in bytes and MD5. It sends the file as it is, never resized, so
+/// an exact match is enough. (Jellyfin says outright when there is no cover.)
+const PLACEHOLDERS: [(usize, &str); 3] = [
+    // Blue record, 0.55 and later.
+    (69228, "83d193cefca2810f217cffd533241508"),
+    // 0.54.
+    (17464, "4b0f367782816e4fc2f30c1fb2ecbf06"),
+    // PNG, up to 0.53.
+    (300162, "7aa122cd523ed1f6a77aa512df21644d"),
+];
+
+/// Whether a server sent its stand-in picture instead of a real cover.
+fn is_placeholder(bytes: &[u8]) -> bool {
+    PLACEHOLDERS.iter().any(|(size, _)| *size == bytes.len()) && {
+        let hash = format!("{:x}", md5::compute(bytes));
+        PLACEHOLDERS.iter().any(|(_, md5)| *md5 == hash)
+    }
+}
+
+/// Remove placeholders that were cached as covers before they were
+/// recognised, so those albums can get a real one.
+fn drop_cached_placeholders(covers: std::collections::HashSet<&Path>) {
+    for path in covers {
+        // Only a file of exactly the right size is worth reading.
+        let suspect = std::fs::metadata(path)
+            .is_ok_and(|m| PLACEHOLDERS.iter().any(|(size, _)| *size as u64 == m.len()));
+        if suspect && std::fs::read(path).is_ok_and(|bytes| is_placeholder(&bytes)) {
+            let _ = std::fs::remove_file(path);
+            mark_no_cover(path);
+        }
+    }
+}
+
+/// How long a "there is no cover" answer is trusted before asking again.
+const NO_COVER_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// File extension marking such an answer. Not the earlier "none", which was
+/// also left when the lookup merely failed, so those are asked again.
+const NO_COVER_MARK: &str = "none2";
+
+fn mark_no_cover(cover: &Path) {
+    let _ = std::fs::write(cover.with_extension(NO_COVER_MARK), b"");
+}
+
+/// Whether the cover cached at `path` should be fetched: it isn't there, and
+/// wasn't found to be missing in the last week.
+pub fn wants_cover(path: &Path) -> bool {
+    let recently_none = std::fs::metadata(path.with_extension(NO_COVER_MARK))
+        .ok()
+        .and_then(|m| m.modified().ok()?.elapsed().ok())
+        .is_some_and(|age| age < NO_COVER_FOR);
+    !recently_none && !path.exists()
+}
+
 /// Download covers `(server cover id, destination)` for a remote source.
-/// Failures are logged and skipped: a missing cover is not an error.
+/// Failures are logged and skipped: a missing cover is not an error. A
+/// server's placeholder is not kept, which leaves the album to the online lookup.
 pub fn fetch_covers(source: &SourceConfig, covers: &[(String, PathBuf)]) -> Result<()> {
     enum Remote {
         Subsonic(subsonic::Client),
@@ -286,7 +344,13 @@ pub fn fetch_covers(source: &SourceConfig, covers: &[(String, PathBuf)]) -> Resu
                         Remote::Subsonic(c) => c.cover(cover_id),
                         Remote::Jellyfin(c) => c.cover(cover_id),
                     }
-                    .and_then(|bytes| write_atomically(dest, &bytes));
+                    .and_then(|bytes| {
+                        if is_placeholder(&bytes) {
+                            mark_no_cover(dest);
+                            return Ok(());
+                        }
+                        write_atomically(dest, &bytes)
+                    });
                     if let Err(err) = result {
                         log::warn!("cover {cover_id} not fetched: {err}");
                     }
@@ -303,12 +367,17 @@ pub fn online_cover_path(artist: &str, album: &str) -> Result<PathBuf> {
 }
 
 /// Look an album's cover up online and cache it at `dest`. When nothing is
-/// found, an empty `.none` marker is left so it isn't asked for again.
+/// found, a marker is left so it isn't asked for again for a week; a lookup
+/// that failed leaves none.
 pub fn fetch_online_cover(artist: &str, album: &str, dest: &Path) -> bool {
     match coverart::fetch(artist, album) {
-        Some(bytes) => write_atomically(dest, &bytes).is_ok(),
-        None => {
-            let _ = std::fs::write(dest.with_extension("none"), b"");
+        Ok(Some(bytes)) => write_atomically(dest, &bytes).is_ok(),
+        Ok(None) => {
+            mark_no_cover(dest);
+            false
+        }
+        Err(err) => {
+            log::warn!("online cover for {album} not fetched: {err:#}");
             false
         }
     }
@@ -479,6 +548,47 @@ mod tests {
         assert_eq!(parse_iso8601("2000-02-29T00:00:00Z"), Some(951782400));
         assert_eq!(parse_iso8601("2024-03-01T12:00:00.0000000Z"), Some(1709294400));
         assert_eq!(parse_iso8601("garbage"), None);
+    }
+
+    #[test]
+    fn a_missing_cover_is_asked_for_again_after_a_week() {
+        let dir = std::env::temp_dir().join(format!("symphh-covers-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cover");
+        assert!(wants_cover(&path));
+        mark_no_cover(&path);
+        assert!(!wants_cover(&path));
+        let marker = std::fs::OpenOptions::new().write(true).open(path.with_extension(NO_COVER_MARK)).unwrap();
+        marker.set_modified(std::time::SystemTime::now() - NO_COVER_FOR * 2).unwrap();
+        assert!(wants_cover(&path));
+        std::fs::write(&path, b"image").unwrap();
+        assert!(!wants_cover(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_exact_placeholder_is_rejected() {
+        assert!(!is_placeholder(b""));
+        // The right size alone is not enough.
+        assert!(!is_placeholder(&vec![0u8; PLACEHOLDERS[0].0]));
+    }
+
+    /// Needs Navidrome's own files: put them in a folder and name it in
+    /// SYMPHH_PLACEHOLDERS, then run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn recognises_navidromes_placeholders() {
+        let dir = std::env::var("SYMPHH_PLACEHOLDERS").unwrap();
+        let cached = std::env::temp_dir().join(format!("symphh-placeholder-test-{}", std::process::id()));
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            assert!(is_placeholder(&std::fs::read(&path).unwrap()), "{}", path.display());
+            // One cached earlier is removed and not asked for again.
+            std::fs::copy(&path, &cached).unwrap();
+            drop_cached_placeholders([cached.as_path()].into());
+            assert!(!cached.exists() && !wants_cover(&cached));
+            std::fs::remove_file(cached.with_extension(NO_COVER_MARK)).unwrap();
+        }
     }
 
     #[test]
