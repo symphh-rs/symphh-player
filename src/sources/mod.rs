@@ -155,9 +155,10 @@ pub fn forget_missing_lyrics(track: &Track) {
 /// A track's lyrics from LRCLIB, asked once and then remembered.
 fn online_lyrics(track: &Track) -> Result<Option<String>> {
     let cache = lyrics_cache(track, "online").ok();
-    // Marks an answer from a lookup that prefers the original script. One
-    // saved before it did may be a romanised copy, so that is asked again.
-    let marker = cache.as_ref().map(|path| path.with_extension("checked"));
+    // Marks an answer from a lookup that prefers the original script and the
+    // version with the same guests. One saved before it did may be a romanised
+    // copy or another version, so that is asked again.
+    let marker = cache.as_ref().map(|path| path.with_extension("checked2"));
     let ask = || {
         let found = lrclib::lyrics(&track.title, &track.artist, &track.album, track.secs)?;
         if let Some(marker) = &marker {
@@ -167,7 +168,9 @@ fn online_lyrics(track: &Track) -> Result<Option<String>> {
     };
     let found = remembered(track, "online", ask)?;
     let checked = marker.as_ref().is_none_or(|marker| marker.exists());
-    if checked || !found.as_deref().is_some_and(lrclib::may_be_romanised) {
+    let doubtful =
+        |text: &str| lrclib::may_be_romanised(text) || lrclib::names_guests(&track.title, &track.artist);
+    if checked || !found.as_deref().is_some_and(doubtful) {
         return Ok(found);
     }
     match ask() {

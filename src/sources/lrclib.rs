@@ -105,6 +105,43 @@ fn main_artists(credit: &str) -> Vec<String> {
     names
 }
 
+/// The lead artist and guests, when a track names any ("A feat. B & C", or a
+/// guest in its title); empty when it doesn't. Whoever follows a bullet is
+/// left out: that is often a songwriter, whom LRCLIB doesn't list.
+fn with_guests(title: &str, credit: &str) -> Vec<String> {
+    let first = credit.split(" • ").next().unwrap_or(credit);
+    let mut names: Vec<String> = Vec::new();
+    let mut guests = false;
+    for (text, is_title) in [(first, false), (title, true)] {
+        let start = guest_at(text);
+        if !is_title {
+            names.push(text[..start.unwrap_or(text.len())].trim().to_string());
+        }
+        let Some(start) = start else { continue };
+        // Past the bracket or space, then past the word itself.
+        let listed = text[start + 1..].split_once([' ', '.']).map_or("", |(_, listed)| listed);
+        let listed = listed.trim_start_matches(['.', ' ']);
+        let listed = &listed[..listed.find(['(', ')', '[', ']']).unwrap_or(listed.len())];
+        let mut each = vec![listed];
+        for separator in BETWEEN_ARTISTS {
+            each = each.into_iter().flat_map(|part| part.split(separator)).collect();
+        }
+        for name in each.into_iter().map(str::trim).filter(|name| !name.is_empty()) {
+            guests = true;
+            if !names.iter().any(|known| same(known, name)) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    if guests { names } else { Vec::new() }
+}
+
+/// Whether a track names guests, so that lyrics looked up by its lead artist
+/// alone may be another version's.
+pub fn names_guests(title: &str, artist: &str) -> bool {
+    !with_guests(title, artist).is_empty()
+}
+
 /// Whether two names are the same but for case, accents, spaces and punctuation.
 pub(super) fn same(a: &str, b: &str) -> bool {
     let plain = |name: &str| match fold(name).replace(' ', "") {
@@ -210,6 +247,52 @@ fn look_up(
     if title.trim().is_empty() {
         return Ok(None);
     }
+    // The same song often exists without the guests, just as long but with
+    // other words, so a version crediting everyone comes first.
+    let everyone = with_everyone(title, artist, secs, &fetch)?;
+    if everyone.as_deref().is_some_and(|text| !may_be_romanised(text)) {
+        return Ok(everyone);
+    }
+    let by_lead = by_lead_artist(title, artist, album, secs, &fetch);
+    let Some(mine) = everyone else { return by_lead };
+    // Only the same song in its original script is better.
+    let original = by_lead.ok().flatten().filter(|t| in_original_script(t) && keeps_timing(&mine, t));
+    Ok(Some(original.unwrap_or(mine)))
+}
+
+/// Lyrics of a version that credits every guest the track names.
+fn with_everyone(
+    title: &str,
+    artist: &str,
+    secs: u32,
+    fetch: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let names = with_guests(title, artist);
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let short_title = without_guest(title);
+    let Some(body) = fetch(&search_url(&short_title, &names.join(" ")))? else { return Ok(None) };
+    let entries: Vec<Entry> = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
+    let entries = entries
+        .into_iter()
+        .filter(|e| same(&without_guest(e.title()), &short_title))
+        .filter(|e| {
+            let credit = e.artist_name.as_deref().unwrap_or_default();
+            names.iter().all(|name| credits(credit, name))
+        })
+        .collect();
+    Ok(best(entries, secs))
+}
+
+/// Lyrics of a version by the track's lead artist, whoever else is on it.
+fn by_lead_artist(
+    title: &str,
+    artist: &str,
+    album: &str,
+    secs: u32,
+    fetch: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
     let short_title = without_guest(title);
     for artist in main_artists(artist) {
         let any_album = format!(
@@ -410,6 +493,41 @@ mod tests {
         ] {
             assert_eq!(found(&rows, "Some Song", artist, 200).as_deref(), Some("made up"), "{artist}");
         }
+    }
+
+    #[test]
+    fn prefers_the_version_with_the_same_guests() {
+        let rows = [
+            ("Song", "First", 210, "without them"),
+            ("Song", "First & Second", 210, "one of them"),
+            ("Song", "First, Second, Third & FOURTH", 206, "remix"),
+            ("Song", "First/Second/Third/Fourth", 211, "everyone"),
+        ];
+        let find = |title, artist| found(&rows, title, artist, 210);
+        assert_eq!(find("Song", "First feat. Second, Third & Fourth • Writer").as_deref(), Some("everyone"));
+        assert_eq!(find("Song (feat. Second, Third & Fourth)", "First").as_deref(), Some("everyone"));
+        // Nobody else named: the version by the artist alone.
+        assert_eq!(find("Song", "First").as_deref(), Some("without them"));
+        // No version credits this guest, so the lead artist's will do.
+        assert_eq!(find("Song", "First feat. Someone").as_deref(), Some("without them"));
+    }
+
+    #[test]
+    fn reads_who_the_guests_are() {
+        assert_eq!(with_guests("Song", "A feat. B, C & D • Writer"), ["A", "B", "C", "D"]);
+        assert_eq!(with_guests("Song (ft. B) [Remix]", "A"), ["A", "B"]);
+        assert_eq!(with_guests("Song (feat. B)", "A featuring B"), ["A", "B"]);
+        assert!(with_guests("Song", "A • Writer").is_empty());
+        assert!(!names_guests("Song", "AC/DC"));
+    }
+
+    /// Asks the real service; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn finds_the_full_ignite() {
+        let text = lyrics("Ignite", "K‐391 feat. Alan Walker, Julie Bergan & SeungRi", "Ignite", 210).unwrap().unwrap();
+        // The version without the singers has half as many lines.
+        assert!(text.lines().count() > 40, "{} lines", text.lines().count());
     }
 
     #[test]

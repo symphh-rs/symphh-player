@@ -73,7 +73,112 @@ fn japanese_words(line: &str) -> Option<Vec<(String, Vec<String>)>> {
             words.push((part[done..].to_string(), Vec::new()));
         }
     }
-    Some(words)
+    Some(correct_readings(words))
+}
+
+/// The reading of a small count of people or days, which has a word of its
+/// own: 二人 is ふたり, not にん after に.
+fn counted(number: &str, counter: char) -> Option<&'static str> {
+    let number = match number {
+        "一" | "1" | "１" => 1,
+        "二" | "2" | "２" => 2,
+        "三" | "3" | "３" => 3,
+        "四" | "4" | "４" => 4,
+        "五" | "5" | "５" => 5,
+        "六" | "6" | "６" => 6,
+        "七" | "7" | "７" => 7,
+        "八" | "8" | "８" => 8,
+        "九" | "9" | "９" => 9,
+        "十" => 10,
+        _ => return None,
+    };
+    Some(match (counter, number) {
+        ('人', 1) => "ヒトリ",
+        ('人', 2) => "フタリ",
+        ('人', 4) => "ヨニン",
+        // 一日 is いちにち (a whole day) far more often than ついたち in lyrics.
+        ('日', 2) => "フツカ",
+        ('日', 3) => "ミッカ",
+        ('日', 4) => "ヨッカ",
+        ('日', 5) => "イツカ",
+        ('日', 6) => "ムイカ",
+        ('日', 7) => "ナノカ",
+        ('日', 8) => "ヨウカ",
+        ('日', 9) => "ココノカ",
+        ('日', 10) => "トオカ",
+        _ => return None,
+    })
+}
+
+/// Words IPADIC cuts in two, with the reading of the whole.
+const SPLIT_WORDS: [(&str, &str, &str); 2] = [("高", "鳴り", "タカナリ"), ("エン", "タメ", "エンタメ")];
+
+/// Put right readings that IPADIC's word scores get wrong. It knows 一人 and
+/// 二人 as ひとり and ふたり, but scores a number and a counter as far likelier;
+/// and for 間 and この間 it scores the less common reading higher.
+fn correct_readings(words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<String>)> {
+    const READING: usize = 7;
+    let mut out: Vec<(String, Vec<String>)> = Vec::with_capacity(words.len());
+    let mut words = words.into_iter().peekable();
+    while let Some((mut surface, mut details)) = words.next() {
+        let whole = words
+            .peek()
+            .and_then(|(next, _)| SPLIT_WORDS.iter().find(|(first, second, _)| surface == *first && next == second));
+        if let Some((_, second, reading)) = whole {
+            surface.push_str(second);
+            let mut details = vec!["*".to_string(); READING + 1];
+            details[0] = "名詞".to_string();
+            details[1] = "一般".to_string();
+            details[READING] = reading.to_string();
+            out.push((surface, details));
+            words.next();
+            continue;
+        }
+        let is = |details: &[String], field: usize, value: &str| details.get(field).is_some_and(|d| d == value);
+        // Part of a longer number (十二人) or an ordinal (第二) is read plainly.
+        let in_number = out.last().is_some_and(|(_, d)| is(d, 1, "数") || is(d, 1, "数接続"));
+        if is(&details, 1, "数")
+            && !in_number
+            && let Some((next, next_details)) = words.peek().cloned()
+            && let Some(counter) = next.chars().next()
+            && let Some(reading) = counted(&surface, counter)
+        {
+            // What follows the counter within the same word: 二人組 is split as 二 and 人組.
+            let plain = if counter == '人' { "ニン" } else { "ニチ" };
+            let rest = &next[counter.len_utf8()..];
+            let rest_reading = match rest {
+                "" => Some(""),
+                _ => next_details.get(READING).and_then(|r| r.strip_prefix(plain)),
+            };
+            // Set words that keep the plain reading, such as 一人前.
+            let after = words.clone().skip(1).map(|(s, _)| s).next().unwrap_or_default();
+            let set_word = counter == '人' && (if rest.is_empty() { after.as_str() } else { rest }).starts_with(['前', '称']);
+            if let (Some(rest_reading), false) = (rest_reading, set_word) {
+                let mut merged = next_details.clone();
+                merged.resize(merged.len().max(READING + 1), "*".to_string());
+                merged[0] = "名詞".to_string();
+                merged[1] = "一般".to_string();
+                merged[READING] = format!("{reading}{rest_reading}");
+                surface.push_str(&next);
+                details = merged;
+                words.next();
+            }
+        } else if let Some(reading) = details.get_mut(READING) {
+            // あいだ when what comes before says which: 二人の間, 長い間, 巡る間.
+            // On its own it is ま (間が悪い, 間もない), as in 知らぬ間に.
+            let described = out.last().is_some_and(|(before, d)| {
+                before == "の" || before != "ぬ" && ["動詞", "形容詞", "助動詞"].iter().any(|class| is(d, 0, class))
+            });
+            match surface.as_str() {
+                "間" if reading == "マ" && described => *reading = "アイダ".to_string(),
+                "この間" => *reading = "コノアイダ".to_string(),
+                "その間" => *reading = "ソノアイダ".to_string(),
+                _ => {}
+            }
+        }
+        out.push((surface, details));
+    }
+    out
 }
 
 /// A Japanese line read word by word with the dictionary.
@@ -97,8 +202,8 @@ fn japanese_line(line: &str) -> Option<String> {
             // IPADIC keeps the reading in its eighth field; unknown words have none.
             _ => field(7).map(str::to_string).unwrap_or_else(|| surface.clone()),
         };
-        // Verb endings and the like continue the previous word: 行っ+た, 食べ+て, 好き+です stays apart.
-        let continues = class == "助動詞" && reading != "デス" || kind == "接続助詞" || kind == "接尾" || kind == "非自立";
+        // Verb endings and the like continue the previous word: 行っ+た, 食べ+て; 好き+です and 一人+で stay apart.
+        let continues = class == "助動詞" && reading != "デス" && surface != "で" || kind == "接続助詞" || kind == "接尾" || kind == "非自立";
         match words.last_mut() {
             Some((previous, true)) if continues => previous.push_str(&reading),
             _ => words.push((reading, true)),
@@ -474,6 +579,57 @@ mod tests {
         assert_eq!(romanize("(hey!)心を開いて", true).as_deref(), Some("(hey!)kokoro o hiraite"));
         assert_eq!(furigana("(hey!)心").unwrap().last().unwrap().reading.as_deref(), Some("こころ"));
         assert_eq!(romanize("好奇心", true).as_deref(), Some("koukishin"));
+    }
+
+    #[test]
+    fn people_and_days_have_their_own_words() {
+        for (line, read) in [
+            ("二人の間 通り過ぎた風は", "futari no aida toorisugita kaze wa"),
+            ("一人で", "hitori de"),
+            ("今日は一人", "kyou wa hitori"),
+            ("一人一人", "hitori hitori"),
+            ("二人組", "futarigumi"),
+            ("三人", "sannin"),
+            ("四人", "yonin"),
+            ("十二人", "juu ninin"),
+            ("二人三脚", "nininsankyaku"),
+            ("第二人生", "dai ni jinsei"),
+            ("二日", "futsuka"),
+            ("一日", "ichinichi"),
+        ] {
+            assert_eq!(romanize(line, true).as_deref(), Some(read), "{line}");
+        }
+        // One reading over the whole word, since it can't be divided.
+        let whole = Ruby { text: "二人".into(), reading: Some("ふたり".into()) };
+        assert_eq!(furigana("二人の").unwrap()[0], whole);
+    }
+
+    #[test]
+    fn keeps_whole_words_whole() {
+        assert_eq!(romanize("胸の高鳴りを聞け", true).as_deref(), Some("mune no takanari o kike"));
+        assert_eq!(romanize("人生(エンタメ)", true).as_deref(), Some("jinsei(entame)"));
+        assert_eq!(romanize("高鳴る鼓動", true).as_deref(), Some("takanaru kodou"));
+        let heart = Ruby { text: "高鳴".into(), reading: Some("たかな".into()) };
+        assert_eq!(furigana("高鳴りを").unwrap()[0], heart);
+    }
+
+    #[test]
+    fn reads_aida_except_in_set_phrases() {
+        for (line, read) in [
+            ("長い間", "nagai aida"),
+            ("君との間に", "kimi to no aida ni"),
+            ("この間", "konoaida"),
+            ("巡る間の", "meguru aida no"),
+            ("束の間", "tsukanoma"),
+            ("間が悪い", "ma ga warui"),
+            ("間もない", "ma mo nai"),
+            ("出会って間もない", "deatte ma mo nai"),
+            ("知らぬ間に", "shiranu ma ni"),
+            ("いつの間にか", "itsunomanika"),
+            ("時間", "jikan"),
+        ] {
+            assert_eq!(romanize(line, true).as_deref(), Some(read), "{line}");
+        }
     }
 
     #[test]
