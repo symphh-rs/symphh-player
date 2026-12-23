@@ -6,6 +6,14 @@
 # A tag with a hyphen (v0.0.2-beta) becomes a pre-release. The tag must match
 # the version in Cargo.toml.
 #
+# Every push to main is built too, and replaces the files of the release called
+# "latest". Its files have no version in their names, so their links never
+# change:
+#
+#   https://github.com/symphh-rs/symphh-player/releases/download/latest/symphh-latest-linux-x86_64.tar.gz
+#
+# Installed copies never update to it: they only look at version tags.
+#
 # Each system gets two things:
 #   - an installer for people (tar.gz with install.sh, .dmg, setup .exe)
 #   - the bare program file, which installed copies download to update
@@ -15,6 +23,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: [main]
   # Build an existing tag again, for example after fixing this workflow:
   #   gh workflow run release.yml -f tag=v0.0.2
   workflow_dispatch:
@@ -27,33 +36,47 @@ permissions:
   contents: write
 
 # Two runs for the same tag would overwrite each other's files: take turns.
+# When several pushes to main are waiting, only the newest is built.
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || (github.ref_type == 'branch' && 'latest') || github.ref_name }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   GH_TOKEN: ${{ github.token }}
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ inputs.tag || (github.ref_type == 'branch' && 'latest') || github.ref_name }}
+  # What to build. For main it is the pushed commit: the branch may have moved
+  # on by the time a job starts.
+  SOURCE: ${{ inputs.tag || (github.ref_type == 'branch' && github.sha) || github.ref }}
 
 jobs:
   release:
     name: Create the release
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ env.TAG }}
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ env.SOURCE }}
+          # The earlier tags too, to tell what is new since the last version.
+          fetch-depth: 0
 
       - name: Check the tag matches Cargo.toml
+        id: version
         run: |
           version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
-          if [ "v$version" != "$TAG" ]; then
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "$TAG" != latest ] && [ "v$version" != "$TAG" ]; then
             echo "::error::Tag $TAG does not match Cargo.toml version $version"
             exit 1
           fi
 
       - name: Create the release if it is not there yet
+        if: env.TAG != 'latest'
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; builds will be added to it."
@@ -61,7 +84,10 @@ jobs:
           fi
           flags=""
           case "$TAG" in *-*) flags="--prerelease" ;; esac
-          gh release create "$TAG" --title "sympHH ${TAG#v}" --generate-notes $flags
+          # Named, or GitHub might compare with "latest".
+          previous=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
+          gh release create "$TAG" --title "sympHH ${TAG#v}" --generate-notes \
+            ${previous:+--notes-start-tag "$previous"} $flags
 
   build:
     name: Build for ${{ matrix.name }}
@@ -69,6 +95,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     # A build takes about ten minutes; one that hangs must not hold the release up.
     timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
     strategy:
       # One system failing to build should not hold back the others.
       fail-fast: false
@@ -85,7 +113,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ env.SOURCE }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -106,13 +134,12 @@ jobs:
       - name: Package for Linux
         if: runner.os == 'Linux'
         run: |
-          version="${TAG#v}"
           mkdir dist
           strip target/release/symphh
           # The bare program, for self-update.
           cp target/release/symphh "dist/symphh-${{ matrix.name }}"
           # The installer: the program, its icons and menu entry, and install.sh.
-          dir="symphh-$version-${{ matrix.name }}"
+          dir="symphh-${TAG#v}-${{ matrix.name }}"
           mkdir -p "$dir/icons"
           cp target/release/symphh LICENSE README.md "$dir/"
           cp packaging/linux/install.sh packaging/linux/symphh.desktop "$dir/"
@@ -123,7 +150,6 @@ jobs:
       - name: Package for macOS
         if: runner.os == 'macOS'
         run: |
-          version="${TAG#v}"
           mkdir dist
           strip target/release/symphh
           cp target/release/symphh "dist/symphh-${{ matrix.name }}"
@@ -131,7 +157,7 @@ jobs:
           app="stage/sympHH.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp target/release/symphh "$app/Contents/MacOS/symphh"
-          sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
           # The icon, in the sizes macOS wants. Tags before 0.0.5 lack some of
           # the drawings; theirs are scaled down from the largest they have.
           set="symphh.iconset"
@@ -154,7 +180,7 @@ jobs:
           # An explicit size: left to guess, hdiutil makes the image too small
           # and fails with "No space left on device".
           hdiutil create -volname sympHH -srcfolder stage -ov -format UDZO -fs HFS+ -size 400m \
-            "dist/symphh-$version-${{ matrix.name }}.dmg"
+            "dist/symphh-${TAG#v}-${{ matrix.name }}.dmg"
 
       # The icon is compiled in together with these. Tags before 0.0.5 have neither.
       - name: Check what Windows shows for the program
@@ -163,29 +189,76 @@ jobs:
         run: |
           $info = (Get-Item target\release\symphh.exe).VersionInfo
           $info | Format-List FileDescription, ProductName, CompanyName, FileVersion, ProductVersion, OriginalFilename, InternalName
-          if ($info.FileDescription -ne 'sympHH' -or "v$($info.ProductVersion)" -ne $env:TAG) {
-            throw "symphh.exe calls itself '$($info.FileDescription)' $($info.ProductVersion), not sympHH $env:TAG"
+          if ($info.FileDescription -ne 'sympHH' -or $info.ProductVersion -ne $env:VERSION) {
+            throw "symphh.exe calls itself '$($info.FileDescription)' $($info.ProductVersion), not sympHH $env:VERSION"
           }
 
       - name: Package for Windows
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          version="${TAG#v}"
           mkdir dist
           cp target/release/symphh.exe "dist/symphh-${{ matrix.name }}.exe"
           # Inno Setup comes with the runner; the script writes into dist/.
-          iscc "//DAppVersion=$version" 'packaging\windows\symphh.iss'
+          iscc "//DAppVersion=$VERSION" 'packaging\windows\symphh.iss'
+          if [ "$TAG" = latest ]; then
+            mv "dist/symphh-$VERSION-${{ matrix.name }}-setup.exe" "dist/symphh-latest-${{ matrix.name }}-setup.exe"
+          fi
 
       - name: Attach to the release
+        if: env.TAG != 'latest'
         shell: bash
         run: gh release upload "$TAG" dist/* --clobber
+
+      - name: Hand over to the latest release
+        if: env.TAG == 'latest'
+        uses: actions/upload-artifact@v7
+        with:
+          name: symphh-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  latest:
+    name: Renew the latest release
+    # Only once every system has built, so that all files are from one commit.
+    needs: [release, build]
+    if: needs.release.outputs.tag == 'latest'
+    runs-on: ubuntu-latest
+    env:
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.release.outputs.version }}
+      COMMIT: ${{ needs.release.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Move the tag and replace the files
+        run: |
+          (cd files && sha256sum * > ../SHA256SUMS)
+          cat SHA256SUMS
+          if gh api "repos/$GH_REPO/git/ref/tags/latest" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$COMMIT" -F force=true >/dev/null
+          else
+            gh api "repos/$GH_REPO/git/refs" -f ref=refs/tags/latest -f sha="$COMMIT" >/dev/null
+          fi
+          notes="Built from the newest code on main ($COMMIT), after version $VERSION. The links below stay the same; the files are replaced on every push.
+
+          This may have bugs that the numbered versions don't. It does not update itself to newer builds of main, only to the next numbered version."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "Latest build" --notes "$notes" --prerelease
+          else
+            gh release create latest --title "Latest build" --notes "$notes" --prerelease --verify-tag
+          fi
+          gh release upload latest files/* SHA256SUMS --clobber
 
   checksums:
     name: List checksums
     # After the builds, whichever of them worked.
-    needs: build
-    if: always()
+    needs: [release, build]
+    if: always() && needs.release.outputs.tag != 'latest'
     runs-on: ubuntu-latest
     steps:
       - name: Write SHA256SUMS for the program files

@@ -63,6 +63,16 @@ Download the installer for your system from the
   The app is not signed with an Apple developer certificate, so the first
   time you have to right-click it and choose Open.
 
+### Latest build
+
+Every change to the code is built as well. These links never change and always
+give the newest build:
+[Linux](https://github.com/symphh-rs/symphh-player/releases/download/latest/symphh-latest-linux-x86_64.tar.gz),
+[Windows](https://github.com/symphh-rs/symphh-player/releases/download/latest/symphh-latest-windows-x86_64-setup.exe),
+[macOS](https://github.com/symphh-rs/symphh-player/releases/download/latest/symphh-latest-macos-arm64.dmg).
+They may have bugs that the numbered versions don't, and update themselves only
+to the next numbered version.
+
 ### Updates
 
 An installed copy updates itself. When it starts it asks GitHub for the

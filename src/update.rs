@@ -367,7 +367,10 @@ mod tests {
             {"name": "SHA256SUMS", "browser_download_url": "https://example.test/sums"}
         ]},
         {"tag_name": "v9.9.9", "draft": true, "assets": []},
-        {"tag_name": "nightly", "assets": []},
+        {"tag_name": "latest", "prerelease": true, "assets": [
+            {"name": "symphh-linux-x86_64", "browser_download_url": "https://example.test/latest"},
+            {"name": "SHA256SUMS", "browser_download_url": "https://example.test/latest-sums"}
+        ]},
         {"tag_name": "v0.0.1", "assets": []}
     ]"#;
 
