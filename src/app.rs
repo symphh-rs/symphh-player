@@ -3026,6 +3026,9 @@ impl Shell {
         cx.notify();
     }
 
+    /// The whole bar moves the window. On Windows the system takes every press
+    /// on such an area for itself and the click never arrives, so whatever can
+    /// be clicked here must `occlude` the bar behind it.
     fn title_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         TitleBar::new().h(px(52.)).child(
             h_flex()
@@ -3044,6 +3047,7 @@ impl Shell {
                 .child(
                     h_flex().flex_1().justify_center().child(
                         h_flex()
+                            .occlude()
                             .w(px(440.))
                             .h(px(36.))
                             .px_3()
@@ -3061,6 +3065,7 @@ impl Shell {
                     h_flex().w(px(240.)).justify_end().gap_2().pr_2().children(match &self.update {
                         UpdateState::Ready(version) => Some(
                             Button::new("restart-to-update")
+                                .occlude()
                                 .primary()
                                 .small()
                                 .rounded(ButtonRounded::Size(px(16.)))
@@ -3070,6 +3075,7 @@ impl Shell {
                         ),
                         UpdateState::Available(version) => Some(
                             Button::new("update-available")
+                                .occlude()
                                 .outline()
                                 .small()
                                 .rounded(ButtonRounded::Size(px(16.)))
@@ -3080,6 +3086,7 @@ impl Shell {
                         _ => None,
                     }).child(
                         icon_button("settings", IconName::Settings, "Settings")
+                            .occlude()
                             .selected(self.view == View::Settings)
                             .on_click(cx.listener(|this, _, window, cx| this.go(View::Settings, window, cx))),
                     ),
