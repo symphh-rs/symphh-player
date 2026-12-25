@@ -62,16 +62,16 @@ pub enum ThemeChoice {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Visualizer {
+    /// A closed curve around the cover.
     #[default]
+    Ring,
+    /// Separate spokes around the cover.
+    RingBands,
     Bars,
     Line,
     Fill,
     /// The sound's own waveform, vibrating around a centre line.
     Wave,
-    /// A closed curve around the cover.
-    Ring,
-    /// Separate spokes around the cover.
-    RingBands,
     AsciiBars,
     AsciiWave,
 }
@@ -248,7 +248,7 @@ impl Default for Settings {
             auto_update: true,
             song_cache: false,
             song_cache_mb: 1024,
-            visualizer: Visualizer::Bars,
+            visualizer: Visualizer::Ring,
             visual_info: true,
             visual_info_pills: false,
             visual_logo: true,
@@ -430,6 +430,15 @@ mod tests {
         let off = Settings { visual_gradient: false, ..Settings::default() };
         let read: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!read.visual_gradient);
+    }
+
+    #[test]
+    fn the_visualiser_starts_as_a_ring_but_keeps_a_saved_choice() {
+        assert_eq!(Settings::default().visualizer, Visualizer::Ring);
+        let unset: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(unset.visualizer, Visualizer::Ring);
+        let chosen: Settings = serde_json::from_str(r#"{"visualizer":"bars"}"#).unwrap();
+        assert_eq!(chosen.visualizer, Visualizer::Bars);
     }
 
     #[test]

@@ -4192,12 +4192,12 @@ impl Shell {
     /// and the style picker along the bottom.
     fn visualizer_view(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         const STYLES: [(Visualizer, &str); 8] = [
+            (Visualizer::Ring, "Ring"),
+            (Visualizer::RingBands, "Spokes"),
             (Visualizer::Bars, "Bars"),
             (Visualizer::Line, "Line"),
             (Visualizer::Fill, "Fill"),
             (Visualizer::Wave, "Wave"),
-            (Visualizer::Ring, "Ring"),
-            (Visualizer::RingBands, "Spokes"),
             (Visualizer::AsciiBars, "ASCII bars"),
             (Visualizer::AsciiWave, "ASCII line"),
         ];
