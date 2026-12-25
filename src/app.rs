@@ -3321,6 +3321,13 @@ impl Shell {
     // ---- Chrome --------------------------------------------------------
 
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        // One position serves every list of this kind, so one that is opened
+        // anew starts at its top. Back from the now-playing page it stays.
+        if self.view == View::Playlists
+            && matches!(view, View::Liked | View::Playlist(_) | View::ServerPlaylist { .. })
+        {
+            self.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         self.view = view;
         self.momentum.stop();
         self.page_scroll.set_offset(point(px(0.), px(0.)));
@@ -6382,6 +6389,9 @@ impl Shell {
     /// The tracks of a playlist, each playing the list from there. `inside` is
     /// the user's own playlist they are in, which they can be taken out of.
     fn playlist_rows(&self, tracks: Vec<usize>, inside: Option<String>, cx: &mut Context<Self>) -> UniformList {
+        // Shared by the rows: it can be the whole library, and they are made
+        // again with every redraw.
+        let tracks = Rc::new(tracks);
         uniform_list(
             "playlist-tracks",
             tracks.len(),
@@ -6393,7 +6403,7 @@ impl Shell {
                         let queue = tracks.clone();
                         let row = this
                             .track_row(("playlist-track", n), index, None, p)
-                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.to_vec(), n, window, cx)));
                         Some(this.track_menu_in(row, index, inside.clone(), cx))
                     })
                     .collect::<Vec<_>>()
