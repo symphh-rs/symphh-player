@@ -1222,6 +1222,10 @@ impl Shell {
         }
     }
 
+    fn is_syncing(&self, id: &str) -> bool {
+        matches!(self.status.get(id), Some(Status::Syncing))
+    }
+
     /// (Re)load a source's tracks in the background.
     fn sync(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
         self.status.insert(source.id.clone(), Status::Syncing);
@@ -1323,16 +1327,22 @@ impl Shell {
                 match result {
                     Ok(Some((info, tracks))) => {
                         this.server_playlists.entry(source.id.clone()).or_default().store(info, id, &tracks);
-                        // Rows and menus work by library position, so songs the
-                        // library has not seen join it. Before the first sync
-                        // they wait: an entry in `synced` means it is done.
+                        // Rows work by library position, so songs the library
+                        // has not seen join it. Before the first sync they
+                        // wait: an entry in `synced` means it is done.
                         let new = unknown_tracks(&this.library.by_key, &tracks);
-                        if !new.is_empty()
-                            && let Some(synced) = this.synced.get_mut(&source.id)
-                        {
+                        if new.is_empty() {
+                            return;
+                        }
+                        if let Some(synced) = this.synced.get_mut(&source.id) {
                             synced.extend(new);
                             this.rebuild(cx);
                             this.fetch_covers(source, cx);
+                        } else if !this.is_syncing(&source.id) {
+                            // The first sync failed, but the server answers now.
+                            // Only then: a sync asks for the open playlist again,
+                            // so one after every answer would never end.
+                            this.sync(source, cx);
                         }
                     }
                     Ok(None) => {
@@ -6548,13 +6558,12 @@ impl Shell {
                     ),
             )
             .child(if count == 0 {
-                div().flex_1().px_8().text_sm().text_color(p.on_surface_variant).child(match fetched {
-                    None if loading => "Loading…",
-                    None => "It could not be loaded. Press Refresh to try again.",
-                    Some(0) => "This playlist is empty on the server.",
-                    // It has songs; the line under the name says they are not available.
-                    Some(_) => "",
-                })
+                div().flex_1().px_8().text_sm().text_color(p.on_surface_variant).child(no_rows_text(
+                    fetched,
+                    loading,
+                    self.is_syncing(source),
+                    self.synced.contains_key(source),
+                ))
             } else {
                 scrolling_list(list, &self.playlist_scroll)
             })
@@ -7666,6 +7675,21 @@ fn server_playlist_detail(smart: bool, shown: usize, hidden: usize, host: &str) 
     format!("{kind}{}{place}", track_count(shown, hidden))
 }
 
+/// What a server playlist's page says in place of rows. `fetched` is how many
+/// songs the server sent, if it was asked yet; `read` is whether its library
+/// has been read before.
+fn no_rows_text(fetched: Option<usize>, loading: bool, syncing: bool, read: bool) -> &'static str {
+    const RETRY: &str = "It could not be loaded. Press Refresh to try again.";
+    match fetched {
+        None if loading => "Loading…",
+        None => RETRY,
+        Some(0) => "This playlist is empty on the server.",
+        Some(_) if syncing => "Its songs will show once this server's library has been read.",
+        Some(_) if !read => "This server's library could not be read. Press Rescan for it on the Sources page.",
+        Some(_) => RETRY,
+    }
+}
+
 /// A page that scrolls as a whole, from the position kept in `scroll`.
 fn scroll_page(id: &'static str, scroll: &ScrollHandle) -> ScrollPage {
     ScrollPage { id, scroll: scroll.clone(), content: v_flex().p_8().gap_8() }
@@ -8344,7 +8368,8 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Duration, HashMap, Library, Locator, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, Thinned, Track, TrackKey, album_tracks,
-        artist_tracks, colour_pieces, drifted, held_tracks, mixed, seek_redraw, server_playlist_detail, thin_out, unknown_tracks,
+        artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
+        unknown_tracks,
     };
 
     #[test]
@@ -8567,5 +8592,30 @@ mod tests {
             server_playlist_detail(true, 48, 2, "h"),
             "Smart playlist · 48 tracks · 2 not available right now · on h"
         );
+    }
+
+    #[test]
+    fn a_server_playlist_without_rows_says_why() {
+        // Arguments: songs fetched, request under way, source syncing, source read.
+        let retry = "It could not be loaded. Press Refresh to try again.";
+        let empty = "This playlist is empty on the server.";
+        let waiting = "Its songs will show once this server's library has been read.";
+        for (syncing, read) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(no_rows_text(None, true, syncing, read), "Loading…");
+            assert_eq!(no_rows_text(None, false, syncing, read), retry);
+        }
+        // A refresh under way leaves what was shown last.
+        for loading in [false, true] {
+            for (syncing, read) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(no_rows_text(Some(0), loading, syncing, read), empty);
+            }
+            assert_eq!(no_rows_text(Some(3), loading, true, false), waiting);
+            assert_eq!(no_rows_text(Some(3), loading, true, true), waiting);
+            assert_eq!(
+                no_rows_text(Some(3), loading, false, false),
+                "This server's library could not be read. Press Rescan for it on the Sources page."
+            );
+            assert_eq!(no_rows_text(Some(3), loading, false, true), retry);
+        }
     }
 }
