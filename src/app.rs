@@ -3516,7 +3516,7 @@ impl Shell {
             View::Playlists => self.playlists_page(p, cx),
             View::Liked => self.track_list_page(None, p, cx),
             View::Playlist(id) => self.track_list_page(Some(id.clone()), p, cx),
-            View::ServerPlaylist { .. } => self.playlists_page(p, cx),
+            View::ServerPlaylist { source, id } => self.server_playlist_page(source, id, p, cx),
             View::Albums => self.albums_page(p, cx),
             View::Artists => self.artists_page(p, cx),
             View::Album { artist, title } => self.album_page(artist, title, p, cx),
@@ -6159,9 +6159,16 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Liked songs first, then the user's playlists, with a way to make one.
+    /// Liked songs first, then the user's playlists, with a way to make one,
+    /// then those each server keeps.
     fn playlists_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let entry = |id: ElementId, icon: Icon, name: String, count: usize, view: View, cx: &mut Context<Self>| {
+        let entry = |id: ElementId,
+                     icon: Icon,
+                     name: String,
+                     mark: Option<&'static str>,
+                     count: usize,
+                     view: View,
+                     cx: &mut Context<Self>| {
             h_flex()
                 .id(id)
                 .h(px(72.))
@@ -6185,12 +6192,14 @@ impl Shell {
                         .child(icon.text_color(p.on_secondary_container)),
                 )
                 .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).truncate().child(name))
+                .children(mark.map(|mark| chip(mark, p)))
                 .child(div().flex_none().text_sm().text_color(p.on_surface_variant).child(plural(count, "track")))
         };
         let liked = entry(
             "liked-songs".into(),
             Icon::new(IconName::Heart),
             "Liked songs".to_string(),
+            None,
             self.collections.liked.len(),
             View::Liked,
             cx,
@@ -6205,9 +6214,64 @@ impl Shell {
                     ("playlist", n).into(),
                     Icon::new(Lucide::ListMusic),
                     list.name.clone(),
+                    None,
                     list.tracks.len(),
                     View::Playlist(list.id.clone()),
                     cx,
+                )
+            })
+            .collect();
+        let servers: Vec<_> = self
+            .enabled_sources()
+            .filter_map(|source| {
+                let kept = self.server_playlists.get(&source.id)?;
+                if kept.lists.is_empty() && kept.error.is_none() {
+                    return None;
+                }
+                let host = source.host()?;
+                let error = kept.error.as_ref().map(|reason| {
+                    div().text_sm().text_color(p.error).child(format!("Could not load playlists: {reason}"))
+                });
+                let rows: Vec<_> = kept
+                    .lists
+                    .iter()
+                    .map(|list| {
+                        let (icon, mark) =
+                            if list.smart { (Lucide::Sparkles, Some("Smart")) } else { (Lucide::ListMusic, None) };
+                        entry(
+                            // Two servers may give their playlists the same ids.
+                            SharedString::from(format!("server-playlist-{}-{}", source.id, list.id)).into(),
+                            Icon::new(icon),
+                            list.name.clone(),
+                            mark,
+                            list.songs,
+                            View::ServerPlaylist { source: source.id.clone(), id: list.id.clone() },
+                            cx,
+                        )
+                    })
+                    .collect();
+                Some(
+                    v_flex()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_family(DISPLAY_FONT)
+                                        .text_lg()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(format!("On {host}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(p.on_surface_variant)
+                                        .child("As the server has them. They can't be changed here."),
+                                )
+                                .children(error),
+                        )
+                        .child(v_flex().gap_2().children(rows)),
                 )
             })
             .collect();
@@ -6257,7 +6321,7 @@ impl Shell {
                             div()
                                 .text_sm()
                                 .text_color(p.on_surface_variant)
-                                .child("Kept on this computer. Right-click a track or album to add it to one."),
+                                .child("Your playlists are kept on this computer. Right-click a track or album to add it to one."),
                         ),
                     )
                     .child(
@@ -6275,7 +6339,30 @@ impl Shell {
             )
             .children(naming)
             .child(v_flex().gap_2().child(liked).children(rows))
+            .children(servers)
             .into_any_element()
+    }
+
+    /// The tracks of a playlist, each playing the list from there. `inside` is
+    /// the user's own playlist they are in, which they can be taken out of.
+    fn playlist_rows(&self, tracks: Vec<usize>, inside: Option<String>, cx: &mut Context<Self>) -> UniformList {
+        uniform_list(
+            "playlist-tracks",
+            tracks.len(),
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let p = cx.m3();
+                range
+                    .filter_map(|n| {
+                        let index = *tracks.get(n)?;
+                        let queue = tracks.clone();
+                        let row = this
+                            .track_row(("playlist-track", n), index, None, p)
+                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                        Some(this.track_menu_in(row, index, inside.clone(), cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
     }
 
     /// Liked songs (`id` is `None`) or one playlist.
@@ -6295,24 +6382,7 @@ impl Shell {
         let hidden = saved - count;
         let confirming = id.is_some() && self.confirm_delete == id;
         let play_all = tracks.clone();
-        let inside = id.clone();
-        let list = uniform_list(
-            "playlist-tracks",
-            count,
-            cx.processor(move |this, range: Range<usize>, _, cx| {
-                let p = cx.m3();
-                range
-                    .filter_map(|n| {
-                        let index = *tracks.get(n)?;
-                        let queue = tracks.clone();
-                        let row = this
-                            .track_row(("playlist-track", n), index, None, p)
-                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
-                        Some(this.track_menu_in(row, index, inside.clone(), cx))
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        );
+        let list = self.playlist_rows(tracks, id.clone(), cx);
         let delete = id.clone().map(|id| {
             let button = Button::new("delete-playlist")
                 .rounded(ButtonRounded::Size(px(20.)))
@@ -6346,11 +6416,7 @@ impl Shell {
                             .justify_between()
                             .child(
                                 v_flex().gap_1().min_w_0().child(headline_text(name)).child(
-                                    div().text_sm().text_color(p.on_surface_variant).child(if hidden > 0 {
-                                        format!("{} · {hidden} not available right now", plural(count, "track"))
-                                    } else {
-                                        plural(count, "track")
-                                    }),
+                                    div().text_sm().text_color(p.on_surface_variant).child(track_count(count, hidden)),
                                 ),
                             )
                             .child(
@@ -6379,6 +6445,94 @@ impl Shell {
                     } else {
                         "This playlist is empty. Right-click a track or album and choose Add to it."
                     })
+            } else {
+                scrolling_list(list, &self.playlist_scroll)
+            })
+            .into_any_element()
+    }
+
+    /// A playlist its server keeps: to play, not to change.
+    fn server_playlist_page(&self, source: &str, id: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let kept = self.server_playlists.get(source);
+        let info = kept.and_then(|kept| kept.lists.iter().find(|list| list.id == id));
+        let loading = self.fetching.contains(&format!("{source}\n{id}"));
+        if info.is_none() && !loading {
+            return empty_state(Lucide::ListMusic, "Playlist not found", "It is no longer on the server.", p)
+                .into_any_element();
+        }
+        let name = info.map(|list| list.name.clone()).unwrap_or_default();
+        let smart = info.is_some_and(|list| list.smart);
+        let host = self.source(source).and_then(SourceConfig::host).unwrap_or_default();
+        let fetched = kept.and_then(|kept| kept.songs.get(id)).map(Vec::len);
+        let tracks = self.server_playlist_tracks(source, id).unwrap_or_default();
+        let count = tracks.len();
+        // Songs the library doesn't hold (yet) can't be shown.
+        let hidden = fetched.unwrap_or(0) - count;
+        let play_all = tracks.clone();
+        let list = self.playlist_rows(tracks, None, cx);
+        let (from, playlist) = (source.to_string(), id.to_string());
+        list_page()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .px_8()
+                    .pt_6()
+                    .pb_4()
+                    .gap_3()
+                    .child(back_button(
+                        "Playlists",
+                        cx.listener(|this, _, window, cx| this.go(View::Playlists, window, cx)),
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .items_end()
+                            .justify_between()
+                            .child(
+                                v_flex().gap_1().min_w_0().child(headline_text(name)).child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(p.on_surface_variant)
+                                        .child(server_playlist_detail(smart, count, hidden, &host)),
+                                ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_none()
+                                    .child(
+                                        Button::new("refresh-playlist")
+                                            .ghost()
+                                            .rounded(ButtonRounded::Size(px(20.)))
+                                            .icon(Icon::new(Lucide::RefreshCw))
+                                            .label("Refresh")
+                                            .disabled(loading)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fetch_playlist(&from, &playlist, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("play-list")
+                                            .primary()
+                                            .rounded(ButtonRounded::Size(px(20.)))
+                                            .icon(Icon::new(IconName::Play))
+                                            .label("Play")
+                                            .disabled(count == 0)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.play(play_all.clone(), 0, window, cx)
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(if count == 0 {
+                div().flex_1().px_8().text_sm().text_color(p.on_surface_variant).child(match fetched {
+                    None if loading => "Loading…",
+                    None => "It could not be loaded. Press Refresh to try again.",
+                    Some(0) => "This playlist is empty on the server.",
+                    // It has songs; the line under the name says they are not available.
+                    Some(_) => "",
+                })
             } else {
                 scrolling_list(list, &self.playlist_scroll)
             })
@@ -7472,6 +7626,19 @@ fn plural(n: usize, noun: &str) -> String {
     if n == 1 { format!("{digits} {noun}") } else { format!("{digits} {noun}s") }
 }
 
+/// How many tracks a list shows, and how many of its own it can't.
+fn track_count(shown: usize, hidden: usize) -> String {
+    let count = plural(shown, "track");
+    if hidden > 0 { format!("{count} · {hidden} not available right now") } else { count }
+}
+
+/// The line under a server playlist's name. An empty `host` is left out.
+fn server_playlist_detail(smart: bool, shown: usize, hidden: usize, host: &str) -> String {
+    let kind = if smart { "Smart playlist · " } else { "" };
+    let place = if host.is_empty() { String::new() } else { format!(" · on {host}") };
+    format!("{kind}{}{place}", track_count(shown, hidden))
+}
+
 /// A page that scrolls as a whole, from the position kept in `scroll`.
 fn scroll_page(id: &'static str, scroll: &ScrollHandle) -> ScrollPage {
     ScrollPage { id, scroll: scroll.clone(), content: v_flex().p_8().gap_8() }
@@ -8149,7 +8316,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Duration, HashMap, Library, Locator, QUIET_ENERGY, Thinned, Track, TrackKey, album_tracks, artist_tracks, colour_pieces,
-        drifted, held_tracks, mixed, seek_redraw, thin_out, unknown_tracks,
+        drifted, held_tracks, mixed, seek_redraw, server_playlist_detail, thin_out, unknown_tracks,
     };
 
     #[test]
@@ -8309,5 +8476,15 @@ mod tests {
         assert!(held_tracks(&empty, &clicked).is_empty());
         assert!(album_tracks(&empty, "Mira", "Tide").is_empty());
         assert!(artist_tracks(&empty, "Oak").is_empty());
+    }
+
+    #[test]
+    fn a_server_playlist_says_what_it_is_and_where() {
+        assert_eq!(server_playlist_detail(false, 41, 0, "music.example.org"), "41 tracks · on music.example.org");
+        assert_eq!(server_playlist_detail(true, 1, 0, "h"), "Smart playlist · 1 track · on h");
+        assert_eq!(
+            server_playlist_detail(true, 48, 2, "h"),
+            "Smart playlist · 48 tracks · 2 not available right now · on h"
+        );
     }
 }

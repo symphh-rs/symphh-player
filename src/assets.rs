@@ -30,8 +30,10 @@ gpui_kit::assets::icon_assets!(
         List,
         Lock,
         LockOpen,
+        RefreshCw,
         RotateCcw,
         SlidersHorizontal,
+        Sparkles,
     ]
 );
 
