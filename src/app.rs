@@ -6466,8 +6466,12 @@ impl Shell {
         let fetched = kept.and_then(|kept| kept.songs.get(id)).map(Vec::len);
         let tracks = self.server_playlist_tracks(source, id).unwrap_or_default();
         let count = tracks.len();
-        // Songs the library doesn't hold (yet) can't be shown.
-        let hidden = fetched.unwrap_or(0) - count;
+        let (shown, hidden) = match fetched {
+            // Songs the library doesn't hold (yet) can't be shown.
+            Some(songs) => (count, songs - count),
+            // Until they are fetched, the server's own count stands in.
+            None => (info.map_or(0, |list| list.songs), 0),
+        };
         let play_all = tracks.clone();
         let list = self.playlist_rows(tracks, None, cx);
         let (from, playlist) = (source.to_string(), id.to_string());
@@ -6493,7 +6497,7 @@ impl Shell {
                                     div()
                                         .text_sm()
                                         .text_color(p.on_surface_variant)
-                                        .child(server_playlist_detail(smart, count, hidden, &host)),
+                                        .child(server_playlist_detail(smart, shown, hidden, &host)),
                                 ),
                             )
                             .child(
