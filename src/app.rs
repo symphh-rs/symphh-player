@@ -1,7 +1,7 @@
 //! The main window: title bar with search, navigation rail, library pages,
 //! sources management and the now-playing bar.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -30,6 +30,7 @@ use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
+use crate::sources::subsonic::PlaylistInfo;
 use crate::sources::{self, ServerKind};
 
 const ROW: Pixels = px(56.);
@@ -252,6 +253,8 @@ enum View {
     Liked,
     /// A playlist, by id.
     Playlist(String),
+    /// A playlist its server keeps, by the source's id and the server's own.
+    ServerPlaylist { source: String, id: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -320,7 +323,9 @@ impl View {
         match self {
             View::Home => Some(Tab::Home),
             View::Tracks => Some(Tab::Tracks),
-            View::Playlists | View::Liked | View::Playlist(_) => Some(Tab::Playlists),
+            View::Playlists | View::Liked | View::Playlist(_) | View::ServerPlaylist { .. } => {
+                Some(Tab::Playlists)
+            }
             View::Albums | View::Album { .. } => Some(Tab::Albums),
             View::Artists | View::Artist(_) => Some(Tab::Artists),
             View::Sources => Some(Tab::Sources),
@@ -492,6 +497,17 @@ struct ServerForm {
     error: Option<String>,
 }
 
+/// The playlists one server keeps. They are its own to change, so they are
+/// only held in memory and asked for again.
+#[derive(Default)]
+struct ServerPlaylists {
+    lists: Vec<PlaylistInfo>,
+    /// Why the list could not be loaded the last time it was asked for.
+    error: Option<String>,
+    /// The songs last fetched, by playlist id, in the server's order.
+    songs: HashMap<String, Vec<TrackKey>>,
+}
+
 pub struct Shell {
     view: View,
     /// Where to return to when the now-playing page is closed.
@@ -500,6 +516,11 @@ pub struct Shell {
     status: HashMap<String, Status>,
     /// Tracks per source id, as last synced.
     synced: HashMap<String, Vec<Track>>,
+    /// The playlists kept by servers, per source id.
+    server_playlists: HashMap<String, ServerPlaylists>,
+    /// What is being asked for: a source id for its list of playlists, or
+    /// "{source id}\n{playlist id}" for the songs of one.
+    fetching: HashSet<String>,
     library: Library,
     /// Search results (track indices) for the current query.
     results: Vec<usize>,
@@ -819,6 +840,8 @@ impl Shell {
             sources,
             status: HashMap::new(),
             synced: HashMap::new(),
+            server_playlists: HashMap::new(),
+            fetching: HashSet::new(),
             library: Library::default(),
             results: Vec::new(),
             form,
@@ -1098,11 +1121,15 @@ impl Shell {
             cx.notify();
             return;
         }
+        if !on {
+            self.server_playlists.remove(id);
+        }
         self.drop_hidden_songs(window, cx);
         self.rebuild(cx);
         if on {
             let source = self.sources[index].clone();
             if self.synced.contains_key(id) {
+                self.fetch_playlists(source.clone(), cx);
                 self.fetch_covers(source, cx);
             } else if !matches!(self.status.get(id), Some(Status::Syncing)) {
                 self.sync(source, cx);
@@ -1164,6 +1191,7 @@ impl Shell {
                         this.status.insert(source.id.clone(), Status::Ready);
                         this.synced.insert(source.id.clone(), tracks);
                         this.rebuild(cx);
+                        this.fetch_playlists(source.clone(), cx);
                         this.fetch_covers(source, cx);
                     }
                     Err(err) => {
@@ -1171,6 +1199,105 @@ impl Shell {
                     }
                 }
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether a source can be asked for playlists: a Subsonic server that is
+    /// switched on.
+    fn has_playlists(&self, id: &str) -> bool {
+        self.source(id).is_some_and(|s| s.enabled && matches!(s.kind, SourceKind::Subsonic { .. }))
+    }
+
+    /// Ask a server in the background which playlists it keeps.
+    fn fetch_playlists(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
+        if !self.has_playlists(&source.id) || !self.fetching.insert(source.id.clone()) {
+            return;
+        }
+        cx.notify();
+        let task = cx.background_executor().spawn({
+            let source = source.clone();
+            async move { sources::playlists(&source) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.fetching.remove(&source.id);
+                cx.notify();
+                // The source may have been switched off or removed meanwhile.
+                if !this.is_enabled(&source.id) {
+                    return;
+                }
+                let kept = this.server_playlists.entry(source.id).or_default();
+                match result {
+                    Ok(lists) => {
+                        kept.songs.retain(|id, _| lists.iter().any(|list| list.id == *id));
+                        kept.lists = lists;
+                        kept.error = None;
+                    }
+                    Err(err) => kept.error = Some(format!("{err:#}")),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ask a server in the background for the songs of one of its playlists.
+    fn fetch_playlist(&mut self, source_id: &str, playlist: &str, cx: &mut Context<Self>) {
+        if !self.has_playlists(source_id) {
+            return;
+        }
+        let Some(source) = self.source(source_id).cloned() else { return };
+        let fetching = format!("{source_id}\n{playlist}");
+        if !self.fetching.insert(fetching.clone()) {
+            return;
+        }
+        cx.notify();
+        let id = playlist.to_string();
+        let task = cx.background_executor().spawn({
+            let (source, id) = (source.clone(), id.clone());
+            async move { sources::playlist(&source, &id) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.fetching.remove(&fetching);
+                cx.notify();
+                // The source may have been switched off or removed meanwhile.
+                if !this.is_enabled(&source.id) {
+                    return;
+                }
+                match result {
+                    Ok(Some((info, tracks))) => {
+                        let kept = this.server_playlists.entry(source.id.clone()).or_default();
+                        kept.songs.insert(id, tracks.iter().map(Track::key).collect());
+                        match kept.lists.iter_mut().find(|list| list.id == info.id) {
+                            Some(list) => *list = info,
+                            None => kept.lists.push(info),
+                        }
+                        // Rows and menus work by library position, so songs the
+                        // library has not seen join it. Before the first sync
+                        // they wait: an entry in `synced` means it is done.
+                        let new = unknown_tracks(&this.library.by_key, &tracks);
+                        if !new.is_empty()
+                            && let Some(synced) = this.synced.get_mut(&source.id)
+                        {
+                            synced.extend(new);
+                            this.rebuild(cx);
+                            this.fetch_covers(source, cx);
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(kept) = this.server_playlists.get_mut(&source.id) {
+                            kept.lists.retain(|list| list.id != id);
+                            kept.songs.remove(&id);
+                        }
+                    }
+                    Err(err) => this.notice = Some(format!("Could not load the playlist: {err:#}")),
+                }
             })
             .ok();
         })
@@ -1341,6 +1468,13 @@ impl Shell {
         self.playlist(id)
             .map(|p| p.tracks.iter().filter_map(|k| self.library.by_key.get(k).copied()).collect())
             .unwrap_or_default()
+    }
+
+    /// Library indices of a server playlist's songs, in the server's order.
+    /// `None` until they have been fetched.
+    fn server_playlist_tracks(&self, source: &str, id: &str) -> Option<Vec<usize>> {
+        let songs = self.server_playlists.get(source)?.songs.get(id)?;
+        Some(songs.iter().filter_map(|k| self.library.by_key.get(k).copied()).collect())
     }
 
     /// Create a playlist from the name field. Returns its id.
@@ -1812,6 +1946,7 @@ impl Shell {
         }
         self.status.remove(id);
         self.synced.remove(id);
+        self.server_playlists.remove(id);
         self.confirm_remove = None;
         self.drop_hidden_songs(window, cx);
         self.rebuild(cx);
@@ -2909,7 +3044,7 @@ impl Shell {
             View::Player => self.before_player.clone(),
             View::Album { .. } => View::Albums,
             View::Artist(_) => View::Artists,
-            View::Liked | View::Playlist(_) => View::Playlists,
+            View::Liked | View::Playlist(_) | View::ServerPlaylist { .. } => View::Playlists,
             View::Settings => View::Home,
             _ => return,
         };
@@ -3147,6 +3282,16 @@ impl Shell {
         // Leaving search shows the page that was asked for.
         self.search.update(cx, |input, cx| input.set_value("", window, cx));
         self.results.clear();
+        // A server's playlists can change at any time, so look again.
+        match self.view.clone() {
+            View::Playlists => {
+                for source in self.enabled_sources().cloned().collect::<Vec<_>>() {
+                    self.fetch_playlists(source, cx);
+                }
+            }
+            View::ServerPlaylist { source, id } => self.fetch_playlist(&source, &id, cx),
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -3358,6 +3503,7 @@ impl Shell {
             View::Playlists => self.playlists_page(p, cx),
             View::Liked => self.track_list_page(None, p, cx),
             View::Playlist(id) => self.track_list_page(Some(id.clone()), p, cx),
+            View::ServerPlaylist { .. } => self.playlists_page(p, cx),
             View::Albums => self.albums_page(p, cx),
             View::Artists => self.artists_page(p, cx),
             View::Album { artist, title } => self.album_page(artist, title, p, cx),
@@ -7889,6 +8035,20 @@ fn seek_redraw(every_frame: bool, width: f32, secs: u32, speed: f32) -> Option<D
     Some(Duration::from_secs_f32(wait))
 }
 
+/// The entries of a server's playlist that the library does not hold, each
+/// once, in the order they first come up.
+fn unknown_tracks(known: &HashMap<TrackKey, usize>, entries: &[Track]) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .filter(|track| {
+            let key = track.key();
+            !known.contains_key(&key) && seen.insert(key)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Where things are in a queue that some tracks were taken out of.
 #[derive(Debug, PartialEq)]
 struct Thinned {
@@ -7949,7 +8109,10 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
-    use super::{Duration, QUIET_ENERGY, colour_pieces, drifted, mixed, seek_redraw, thin_out, Thinned};
+    use super::{
+        Duration, HashMap, Locator, QUIET_ENERGY, Thinned, Track, TrackKey, colour_pieces, drifted, mixed, seek_redraw, thin_out,
+        unknown_tracks,
+    };
 
     #[test]
     fn a_hidden_sources_songs_leave_the_queue() {
@@ -8046,5 +8209,34 @@ mod tests {
         assert_eq!(seek_redraw(false, 560., 36_000, 1.), longest, "a ten-hour track");
         assert_eq!(seek_redraw(false, 560., 0, 1.), longest, "a track of unknown length");
         assert_eq!(seek_redraw(false, 0., 280, 1.), longest, "a bar that was never laid out");
+    }
+
+    #[test]
+    fn songs_new_to_the_library_are_added_once() {
+        let song = |id: &str| Track {
+            source_id: "src".into(),
+            locator: Locator::Subsonic(id.into()),
+            title: id.into(),
+            artist: "a".into(),
+            album: "b".into(),
+            album_artist: "a".into(),
+            disc: 1,
+            number: 0,
+            secs: 0,
+            added: 0,
+            cover: None,
+            cover_id: None,
+            bitrate: None,
+            format: None,
+            bit_depth: None,
+            sample_rate: None,
+            gain_track: None,
+            gain_album: None,
+        };
+        let known: HashMap<TrackKey, usize> = [(song("1").key(), 0)].into();
+        let entries = [song("1"), song("2"), song("2"), song("3")];
+        let new: Vec<String> = unknown_tracks(&known, &entries).into_iter().map(|t| t.title).collect();
+        assert_eq!(new, ["2", "3"]);
+        assert!(unknown_tracks(&known, &[song("1")]).is_empty());
     }
 }
