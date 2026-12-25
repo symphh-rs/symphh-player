@@ -488,20 +488,45 @@ fn search_url(title: &str, artist: &str) -> String {
 /// English-language lyrics for a track, if the database has a version of it
 /// in English with about the same length. Returns candidates, best first.
 pub fn english_versions(title: &str, artist: &str, secs: u32) -> Vec<String> {
+    english_by(title, artist, secs, get)
+}
+
+fn english_by(
+    title: &str,
+    artist: &str,
+    secs: u32,
+    fetch: impl Fn(&str) -> Result<Option<String>>,
+) -> Vec<String> {
     if title.trim().is_empty() {
         return Vec::new();
     }
+    let short_title = without_guest(title);
+    let entries = |title: &str, artist: &str| -> Vec<Entry> {
+        let body = fetch(&search_url(title, artist)).ok().flatten();
+        body.and_then(|body| serde_json::from_str(&body).ok()).unwrap_or_default()
+    };
     main_artists(artist)
         .iter()
-        .filter_map(|artist| get(&search_url(&without_guest(title), artist)).ok().flatten())
-        .map(|body| english_among(&body, secs))
+        .map(|artist| {
+            // Translations are filed as "Song (English Translation)". The
+            // search gives 20 results at most, which a well-known song fills
+            // without them, so they are asked for by that word first.
+            let mut labelled = entries(&format!("{short_title} English"), artist);
+            labelled.retain(|e| same(bare(e.title()), bare(&short_title)));
+            let mut found = english_among(labelled, secs);
+            for text in english_among(entries(&short_title, artist), secs) {
+                if !found.contains(&text) {
+                    found.push(text);
+                }
+            }
+            found
+        })
         .find(|found| !found.is_empty())
         .unwrap_or_default()
 }
 
-/// The English entries in a search reply, timed ones first.
-fn english_among(body: &str, secs: u32) -> Vec<String> {
-    let Ok(entries) = serde_json::from_str::<Vec<Entry>>(body) else { return Vec::new() };
+/// The English entries among search results, timed ones first.
+fn english_among(entries: Vec<Entry>, secs: u32) -> Vec<String> {
     let mut found: Vec<(bool, String)> = entries
         .into_iter()
         .filter(|e| secs == 0 || e.duration.is_none_or(|d| (d - secs as f32).abs() <= 5.))
@@ -547,16 +572,16 @@ mod tests {
     #[test]
     fn finds_only_english_versions_of_the_right_length() {
         let english = "I walk alone tonight\\nAnd you are in my mind\\nWe never said goodbye\\nSo I will wait for you";
-        let finnish = "Olin kurja kulkemassa\\nVillinä vaeltamassa\\nNäin mä pahan painajaisen\\nVellon vanhan vainajaisen";
+        let finnish = "Talo seisoo mäen päällä\\nKissa nukkuu portahalla\\nAurinko jo laskee hiljaa\\nLapset juoksee rantaan päin";
         let body = format!(
             r#"[{{"duration":154,"plainLyrics":"{finnish}"}},
                 {{"duration":155,"plainLyrics":"{english}"}},
                 {{"duration":300,"plainLyrics":"{english}"}}]"#
         );
-        let found = english_among(&body, 154);
+        let found = english_among(serde_json::from_str(&body).unwrap(), 154);
         assert_eq!(found.len(), 1);
         assert!(found[0].starts_with("I walk alone"));
-        assert!(english_among("oops", 154).is_empty());
+        assert!(english_by("Song", "First", 154, |_| Ok(Some("oops".into()))).is_empty());
     }
 
     #[test]
@@ -885,5 +910,24 @@ mod tests {
         assert_eq!(find("Song (Sped up + Slowed)", 100).as_deref(), Some(NORMAL));
         // Elsewhere, a longer version may just end later.
         assert_eq!(find("Album", 120).as_deref(), Some(NORMAL));
+    }
+
+    #[test]
+    fn finds_a_labelled_translation_the_search_leaves_out() {
+        let english = "I walk alone in the night\nand you are in my mind\nwe were the stars\nand I will be with you";
+        // The search stops at 20 results, and the original fills them.
+        let mut rows = vec![("Song", "First", 200, ORIGINAL); 25];
+        rows.push(("Song (English Translation)", "First", 200, english));
+        rows.push(("Another Song (English Version)", "First", 200, "you and I are the other song\nand\nthe\nyou"));
+        let first_page = |url: &str| -> Result<Option<String>> {
+            let body = database(&rows, url)?.unwrap();
+            let mut found: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+            found.truncate(20);
+            Ok(Some(serde_json::Value::from(found).to_string()))
+        };
+        assert_eq!(english_by("Song", "First & Second", 200, first_page), [english]);
+        // A version under the plain title still counts.
+        let rows = [("Song", "First", 200, english)];
+        assert_eq!(english_by("Song", "First", 200, |url| database(&rows, url)), [english]);
     }
 }
