@@ -18,7 +18,8 @@
 - Server playlists live in memory only. No new file is written.
 - Exact words on screen: "On {host}", "As the server has them. They can't be changed here.", "Smart", "Could not load playlists: {reason}", "Refresh", "Smart playlist · ", "N tracks · on {host}", "This playlist is empty on the server.", "Loading…", "Could not load the playlist: {reason}", "Playlist not found" with "It is no longer on the server.".
 - Spelling in comments and text is British, as in the rest of the code. Comments say why, in plain words, one or two lines.
-- No commits: leave the change in the working tree for the owner. `README.md` already has an uncommitted change by the owner; keep it.
+- Work only in the worktree this plan is run from, on its branch `worktree-server-playlists`. One commit per task, made with the command in the task's last step; never push, never touch another branch.
+- A commit message is one plain sentence in the style of `git log` (for example "Make the buttons in the title bar work on Windows"), followed by a blank line and `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`.
 - Do not run the app. Check with `cargo test` and `cargo build`.
 
 ## Review Focus
@@ -175,6 +176,13 @@ Both `sources` functions build the client with `subsonic::Client::for_source`, a
 Run: `cargo test --bin symphh 2>&1 | tail -15`
 Expected: every test passes, the five new ones among them.
 
+- [ ] **Step 7: Commit**
+
+```bash
+git add -- src/sources/subsonic.rs src/sources/mod.rs src/config.rs
+git commit -m "Ask a Subsonic server for its playlists" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
 ---
 
 ### Task 2: Hold server playlists in the shell and fetch them
@@ -261,6 +269,13 @@ Same pattern with `sources::playlist`, keyed in `fetching` by `"{source id}\n{pl
 Run: `cargo test --bin symphh 2>&1 | tail -15` then `cargo build 2>&1 | tail -15`
 Expected: every test passes; the build finishes. Warnings that `server_playlist_tracks` and the `ServerPlaylist` view are not used yet are expected and go away in Task 3; no other new warning.
 
+- [ ] **Step 8: Commit**
+
+```bash
+git add -- src/app.rs
+git commit -m "Fetch a server's playlists and keep them in memory" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
+
 ---
 
 ### Task 3: Show them on the Playlists pages
@@ -320,9 +335,16 @@ One for a smart playlist and one for "Refresh". First choice `Sparkles` and `Ref
 
 - [ ] **Step 6: Update `README.md`**
 
-In "What it does", the bullet "Tracks, liked songs and playlists." gains: "Playlists kept on a Navidrome or other Subsonic server, smart playlists included, are listed as the server has them; they can be played but not changed." Keep the owner's uncommitted lines as they are.
+In "What it does", the bullet "Tracks, liked songs and playlists." gains: "Playlists kept on a Navidrome or other Subsonic server, smart playlists included, are listed as the server has them; they can be played but not changed." Change nothing else in the file.
 
 - [ ] **Step 7: Run everything**
 
 Run: `cargo test --bin symphh 2>&1 | tail -15` then `cargo build 2>&1 | tail -15`
 Expected: every test passes; the build finishes with no warning that was not there before this plan.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add -- src/app.rs src/assets.rs README.md
+git commit -m "Show a server's playlists on the Playlists page" -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
+```
