@@ -37,6 +37,17 @@ impl SourceConfig {
         }
     }
 
+    /// A server's address without the scheme or path, to name it briefly.
+    pub fn host(&self) -> Option<String> {
+        match &self.kind {
+            SourceKind::Local { .. } => None,
+            SourceKind::Subsonic { url, .. } | SourceKind::Jellyfin { url, .. } => {
+                let address = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+                address.split('/').next().map(str::to_string)
+            }
+        }
+    }
+
     pub fn location(&self) -> String {
         match &self.kind {
             SourceKind::Local { path } => path.display().to_string(),
@@ -622,5 +633,18 @@ mod tests {
         let json = r#"[{"id":"a","kind":{"type":"local","path":"/music"}}]"#;
         let sources: Vec<SourceConfig> = serde_json::from_str(json).unwrap();
         assert!(sources[0].enabled);
+    }
+
+    #[test]
+    fn a_servers_host_is_its_address_without_scheme_or_path() {
+        let server = |url: &str| SourceConfig {
+            id: "s".into(),
+            kind: SourceKind::Subsonic { url: url.into(), username: "me".into() },
+            enabled: true,
+        };
+        assert_eq!(server("https://music.example.org").host().as_deref(), Some("music.example.org"));
+        assert_eq!(server("http://192.168.1.5:4533/navidrome").host().as_deref(), Some("192.168.1.5:4533"));
+        let folder = SourceConfig { id: "f".into(), kind: SourceKind::Local { path: "/music".into() }, enabled: true };
+        assert_eq!(folder.host(), None);
     }
 }

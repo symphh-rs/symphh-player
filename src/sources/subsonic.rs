@@ -59,6 +59,29 @@ pub(super) fn encode(value: &str) -> String {
     out
 }
 
+/// One of the playlists a server keeps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaylistInfo {
+    pub id: String,
+    pub name: String,
+    /// How many songs the server says it has.
+    pub songs: usize,
+    /// Filled by the server from rules, as Navidrome's smart playlists are.
+    pub smart: bool,
+}
+
+/// The server has no such thing any more (error 70), which is not a failure to reach it.
+#[derive(Debug)]
+pub struct Missing;
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The server no longer has this.")
+    }
+}
+
+impl std::error::Error for Missing {}
+
 pub struct Client {
     base: String,
     username: String,
@@ -141,6 +164,21 @@ impl Client {
         }
     }
 
+    /// The playlists this user can see on the server.
+    pub fn playlists(&self) -> Result<Vec<PlaylistInfo>> {
+        self.get_json("getPlaylists", &[]).map(playlists_from)
+    }
+
+    /// One playlist and its songs in the server's order, or `None` when the
+    /// server no longer has it.
+    pub fn playlist(&self, id: &str, source_id: &str) -> Result<Option<(PlaylistInfo, Vec<Track>)>> {
+        match self.get_json("getPlaylist", &[("id", id)]) {
+            Ok(response) => Ok(playlist_from(response, source_id)),
+            Err(err) if err.is::<Missing>() => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn get_bytes(&self, endpoint: &str, params: &[(&str, &str)], limit: u64) -> Result<Vec<u8>> {
         let mut response = self
             .agent
@@ -210,6 +248,41 @@ struct Response {
     search_result3: Option<SearchResult>,
     #[serde(rename = "lyricsList")]
     lyrics_list: Option<LyricsList>,
+    playlists: Option<Playlists>,
+    playlist: Option<PlaylistReply>,
+}
+
+#[derive(Deserialize)]
+struct Playlists {
+    #[serde(default)]
+    playlist: Vec<PlaylistReply>,
+}
+
+/// A playlist as sent: `getPlaylists` leaves out the songs.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistReply {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    song_count: usize,
+    /// Only sent for playlists the server fills from rules.
+    valid_until: Option<String>,
+    #[serde(default)]
+    entry: Vec<Song>,
+}
+
+impl PlaylistReply {
+    fn info(&self) -> PlaylistInfo {
+        let name = self.name.trim();
+        PlaylistInfo {
+            id: self.id.clone(),
+            name: if name.is_empty() { "Untitled playlist" } else { name }.to_string(),
+            songs: self.song_count,
+            smart: self.valid_until.is_some(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -310,6 +383,16 @@ impl Song {
     }
 }
 
+fn playlists_from(response: Response) -> Vec<PlaylistInfo> {
+    response.playlists.map(|p| p.playlist.iter().map(PlaylistReply::info).collect()).unwrap_or_default()
+}
+
+fn playlist_from(response: Response, source_id: &str) -> Option<(PlaylistInfo, Vec<Track>)> {
+    let playlist = response.playlist?;
+    let info = playlist.info();
+    Some((info, playlist.entry.into_iter().map(|s| s.into_track(source_id)).collect()))
+}
+
 fn parse_response(text: &str) -> Result<Response> {
     let envelope: Envelope = serde_json::from_str(text)
         .map_err(|_| anyhow!("The server did not answer like a Subsonic server. Check the address."))?;
@@ -318,6 +401,7 @@ fn parse_response(text: &str) -> Result<Response> {
         let (code, message) = response.error.map(|e| (e.code, e.message)).unwrap_or((0, String::new()));
         return Err(match code {
             40 | 41 => anyhow!("Wrong username or password."),
+            70 => anyhow::Error::new(Missing),
             _ if message.is_empty() => anyhow!("The server refused the request (code {code})."),
             _ => anyhow!("Server error: {message}"),
         });
@@ -381,4 +465,90 @@ mod tests {
         assert!(parse_response("<html>").is_err());
     }
 
+    #[test]
+    fn parses_the_list_of_playlists() {
+        let json = r#"{"subsonic-response":{"status":"ok","playlists":{"playlist":[
+            {"id":"p1","name":"Recently added","songCount":50,"duration":12000,"readonly":true,
+             "validUntil":"2026-12-26T10:00:05Z"},
+            {"id":"p2","name":"Road trip","songCount":41,"owner":"someone","public":true,"readonly":false},
+            {"id":"p3"}
+        ]}}}"#;
+        let info = |id: &str, name: &str, songs, smart| PlaylistInfo { id: id.into(), name: name.into(), songs, smart };
+        assert_eq!(
+            playlists_from(parse_response(json).unwrap()),
+            vec![
+                info("p1", "Recently added", 50, true),
+                info("p2", "Road trip", 41, false),
+                info("p3", "Untitled playlist", 0, false),
+            ]
+        );
+        let none = r#"{"subsonic-response":{"status":"ok","playlists":{}}}"#;
+        assert!(playlists_from(parse_response(none).unwrap()).is_empty());
+        let absent = r#"{"subsonic-response":{"status":"ok"}}"#;
+        assert!(playlists_from(parse_response(absent).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_playlist_keeps_the_servers_order_and_its_repeats() {
+        let json = r#"{"subsonic-response":{"status":"ok","playlist":{"id":"p1","name":"Mix","songCount":3,
+            "validUntil":"2026-12-26T10:00:05Z","entry":[
+            {"id":"42","title":"One","artist":"Art","album":"Alb","duration":200},
+            {"id":"43"},
+            {"id":"42","title":"One","artist":"Art","album":"Alb","duration":200}
+        ]}}}"#;
+        let (info, tracks) = playlist_from(parse_response(json).unwrap(), "src").unwrap();
+        assert_eq!(info, PlaylistInfo { id: "p1".into(), name: "Mix".into(), songs: 3, smart: true });
+        let ids: Vec<_> = tracks.iter().map(|t| t.locator.clone()).collect();
+        assert_eq!(ids, ["42", "43", "42"].map(|id| Locator::Subsonic(id.into())));
+        assert_eq!(tracks[1].title, "Untitled");
+        assert!(tracks.iter().all(|t| t.source_id == "src"));
+    }
+
+    #[test]
+    fn an_empty_playlist_and_one_the_server_lost() {
+        let empty = r#"{"subsonic-response":{"status":"ok","playlist":{"id":"p9","name":"Empty","songCount":0}}}"#;
+        let (info, tracks) = playlist_from(parse_response(empty).unwrap(), "src").unwrap();
+        assert_eq!((info.name.as_str(), info.smart, tracks.len()), ("Empty", false, 0));
+        let gone = r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"playlist not found"}}}"#;
+        assert!(parse_response(gone).err().unwrap().is::<Missing>());
+    }
+
+    #[test]
+    fn asks_a_server_for_its_playlists() {
+        // A stand-in server on this machine: it answers each request with the
+        // next reply and records what was asked.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let replies = [
+            r#"{"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"p 1","name":"Mix","songCount":1}]}}}"#,
+            r#"{"subsonic-response":{"status":"ok","playlist":{"id":"p 1","name":"Mix","songCount":1,"entry":[{"id":"42"}]}}}"#,
+            r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"not found"}}}"#,
+        ];
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap();
+                asked.push(String::from_utf8_lossy(&request[..read]).lines().next().unwrap_or("").to_string());
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            asked
+        });
+        let client = Client::new(&base, "me", Credentials { salt: "s".into(), token: "t".into() });
+        assert_eq!(client.playlists().unwrap().len(), 1);
+        let (_, tracks) = client.playlist("p 1", "src").unwrap().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert!(client.playlist("gone", "src").unwrap().is_none());
+        let asked = server.join().unwrap();
+        assert!(asked[0].starts_with("GET /rest/getPlaylists.view?"), "{}", asked[0]);
+        assert!(asked[1].starts_with("GET /rest/getPlaylist.view?") && asked[1].contains("&id=p%201"), "{}", asked[1]);
+        assert!(asked.iter().all(|line| line.starts_with("GET ")));
+    }
 }

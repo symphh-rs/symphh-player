@@ -63,6 +63,26 @@ pub fn sync(source: &SourceConfig) -> Result<Vec<Track>> {
     }
 }
 
+/// The playlists a source's server keeps. Only Subsonic servers are asked.
+pub fn playlists(source: &SourceConfig) -> Result<Vec<subsonic::PlaylistInfo>> {
+    match &source.kind {
+        SourceKind::Subsonic { url, username } => {
+            subsonic::Client::for_source(&source.id, url, username)?.playlists()
+        }
+        SourceKind::Local { .. } | SourceKind::Jellyfin { .. } => Ok(Vec::new()),
+    }
+}
+
+/// One of those playlists and its songs, or `None` when there is no such one.
+pub fn playlist(source: &SourceConfig, id: &str) -> Result<Option<(subsonic::PlaylistInfo, Vec<Track>)>> {
+    match &source.kind {
+        SourceKind::Subsonic { url, username } => {
+            subsonic::Client::for_source(&source.id, url, username)?.playlist(id, &source.id)
+        }
+        SourceKind::Local { .. } | SourceKind::Jellyfin { .. } => Ok(None),
+    }
+}
+
 /// Download a remote track's audio.
 pub fn download(source: &SourceConfig, locator: &Locator) -> Result<Vec<u8>> {
     match (&source.kind, locator) {
