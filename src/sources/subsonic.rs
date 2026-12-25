@@ -17,6 +17,9 @@ const CLIENT_NAME: &str = "symphh";
 const PAGE: usize = 500;
 /// Largest audio file we will download to play.
 const MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
+/// How long the body of one JSON reply may take. Without a limit, a connection
+/// that goes silent part-way would be waited for without end.
+const JSON_BODY_TIME: Duration = Duration::from_secs(3 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Credentials {
@@ -124,6 +127,9 @@ impl Client {
         let text = self
             .agent
             .get(&self.url(endpoint, params))
+            .config()
+            .timeout_recv_body(Some(JSON_BODY_TIME))
+            .build()
             .call()
             .map_err(|e| anyhow!("Could not reach {}: {e}", self.base))?
             .body_mut()
@@ -541,7 +547,9 @@ mod tests {
             }
             asked
         });
-        let client = Client::new(&base, "me", Credentials { salt: "s".into(), token: "t".into() });
+        let mut client = Client::new(&base, "me", Credentials { salt: "s".into(), token: "t".into() });
+        // A proxy set on this machine must not come between the two.
+        client.agent = ureq::Agent::config_builder().proxy(None).build().into();
         assert_eq!(client.playlists().unwrap().len(), 1);
         let (_, tracks) = client.playlist("p 1", "src").unwrap().unwrap();
         assert_eq!(tracks.len(), 1);
