@@ -191,18 +191,23 @@ pub fn bind_keys(cx: &mut App) {
 
 type MenuAction = Rc<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
+/// Finds the library tracks a right-click menu was opened on. Empty when they
+/// are no longer in the library.
+type Clicked = Rc<dyn Fn(&Shell) -> Vec<usize>>;
+
 /// With this many playlists or fewer, right-click menus list them by name;
 /// with more, they offer one "Add to playlist…" entry that opens a picker.
 const PLAYLISTS_IN_MENU: usize = 3;
 
-/// The "add to playlist" part of a right-click menu. `tracks` says which
-/// library tracks to add; `skip` is the playlist the menu was opened inside.
+/// The "add to playlist" part of a right-click menu. `tracks` looks up which
+/// library tracks to add when an entry is clicked; `skip` is the playlist the
+/// menu was opened inside.
 fn playlist_items(
     mut menu: gpui_kit::component::menu::PopupMenu,
     shell: &WeakEntity<Shell>,
     playlists: &[(String, String)],
     skip: Option<&str>,
-    tracks: Rc<dyn Fn(&Shell) -> Vec<usize>>,
+    tracks: Clicked,
 ) -> gpui_kit::component::menu::PopupMenu {
     let offered: Vec<&(String, String)> = playlists.iter().filter(|(id, _)| Some(id.as_str()) != skip).collect();
     if !offered.is_empty() && offered.len() <= PLAYLISTS_IN_MENU {
@@ -212,7 +217,7 @@ fn playlist_items(
                 shell,
                 format!("Add to {name}"),
                 Rc::new(move |this, _, cx| {
-                    let picked = tracks(this);
+                    let picked = this.keys_of(tracks(this));
                     this.add_to_playlist(&id, picked, cx)
                 }),
             ));
@@ -223,10 +228,24 @@ fn playlist_items(
         shell,
         "Add to playlist…",
         Rc::new(move |this, _, cx| {
-            this.adding = Some(tracks(this));
-            cx.notify();
+            let picked = this.keys_of(tracks(this));
+            if !picked.is_empty() {
+                this.adding = Some(picked);
+                cx.notify();
+            }
         }),
     ))
+}
+
+/// Plays what a menu was opened on. With nothing left of it, the queue stays.
+fn play_clicked(clicked: &Clicked) -> MenuAction {
+    let clicked = clicked.clone();
+    Rc::new(move |this, window, cx| {
+        let tracks = clicked(this);
+        if !tracks.is_empty() {
+            this.play(tracks, 0, window, cx);
+        }
+    })
 }
 
 /// A right-click menu entry that runs `action` on the shell.
@@ -541,7 +560,8 @@ pub struct Shell {
     new_playlist: Entity<InputState>,
     naming_playlist: bool,
     /// Tracks waiting for a playlist to be picked in the Add to playlist dialog.
-    adding: Option<Vec<usize>>,
+    /// By key: the library may be rebuilt while it is open.
+    adding: Option<Vec<TrackKey>>,
     /// Playlist id waiting for a second click on Delete.
     confirm_delete: Option<String>,
     album_sort: AlbumSort,
@@ -1192,6 +1212,13 @@ impl Shell {
                         this.synced.insert(source.id.clone(), tracks);
                         this.rebuild(cx);
                         this.fetch_playlists(source.clone(), cx);
+                        // Songs only the open playlist had brought in went with
+                        // the old tracks: fetch it again to get them back.
+                        if let View::ServerPlaylist { source: from, id } = this.view.clone()
+                            && from == source.id
+                        {
+                            this.fetch_playlist(&from, &id, cx);
+                        }
                         this.fetch_covers(source, cx);
                     }
                     Err(err) => {
@@ -1494,9 +1521,17 @@ impl Shell {
         Some(id)
     }
 
-    /// Add library tracks to a playlist, skipping ones already in it.
-    fn add_to_playlist(&mut self, id: &str, tracks: Vec<usize>, cx: &mut Context<Self>) {
-        let keys: Vec<TrackKey> = tracks.into_iter().map(|i| self.library.tracks[i].key()).collect();
+    fn keys_of(&self, tracks: Vec<usize>) -> Vec<TrackKey> {
+        tracks.into_iter().map(|i| self.library.tracks[i].key()).collect()
+    }
+
+    /// Add tracks to a playlist, skipping ones already in it or no longer in
+    /// the library.
+    fn add_to_playlist(&mut self, id: &str, tracks: Vec<TrackKey>, cx: &mut Context<Self>) {
+        let keys = self.keys_of(held_tracks(&self.library, &tracks));
+        if keys.is_empty() {
+            return;
+        }
         let Some(playlist) = self.collections.playlists.iter_mut().find(|p| p.id == id) else { return };
         let before = playlist.tracks.len();
         for key in keys {
@@ -2890,14 +2925,6 @@ impl Shell {
         self.enqueue(rest, next, window, cx);
     }
 
-    fn album_tracks(&self, album: usize) -> Vec<usize> {
-        self.library.albums[album].tracks.clone()
-    }
-
-    fn artist_tracks(&self, artist: usize) -> Vec<usize> {
-        self.library.artists[artist].albums.iter().flat_map(|&a| self.library.albums[a].tracks.clone()).collect()
-    }
-
     /// Jump forwards or backwards in the playing track.
     fn seek_by(&mut self, delta: f32, cx: &mut Context<Self>) {
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
@@ -3053,6 +3080,8 @@ impl Shell {
 
     /// Right-click menu for a library track. In a playlist's own page
     /// (`inside`), it also offers to take the track out of that playlist.
+    /// Like the album and artist menus, it looks up what was clicked only when
+    /// an entry is chosen: positions change if the library is rebuilt meanwhile.
     fn track_menu_in(
         &self,
         row: Stateful<Div>,
@@ -3070,19 +3099,25 @@ impl Shell {
             self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
         row.context_menu(move |menu, _, _| {
             let (album, artist, key) = (album.clone(), artist.clone(), key.clone());
+            let clicked: Clicked = {
+                let key = key.clone();
+                Rc::new(move |this| held_tracks(&this.library, std::slice::from_ref(&key)))
+            };
             let mut menu = menu
-                .item(menu_item(&shell, "Play next", Rc::new(move |this, w, cx| this.enqueue(vec![index], true, w, cx))))
-                .item(menu_item(
-                    &shell,
-                    "Add to queue",
-                    Rc::new(move |this, w, cx| this.enqueue(vec![index], false, w, cx)),
-                ))
+                .item(menu_item(&shell, "Play next", {
+                    let clicked = clicked.clone();
+                    Rc::new(move |this, w, cx| this.enqueue(clicked(this), true, w, cx))
+                }))
+                .item(menu_item(&shell, "Add to queue", {
+                    let clicked = clicked.clone();
+                    Rc::new(move |this, w, cx| this.enqueue(clicked(this), false, w, cx))
+                }))
                 .separator()
                 .item(menu_item(&shell, if liked { "Unlike" } else { "Like" }, {
                     let key = key.clone();
                     Rc::new(move |this, _, cx| this.toggle_like(key.clone(), cx))
                 }));
-            menu = playlist_items(menu, &shell, &playlists, inside.as_deref(), Rc::new(move |_| vec![index]));
+            menu = playlist_items(menu, &shell, &playlists, inside.as_deref(), clicked);
             if let Some(id) = inside.clone() {
                 let key = key.clone();
                 menu = menu.item(menu_item(
@@ -3105,38 +3140,26 @@ impl Shell {
     /// Right-click menu for an album card or row.
     fn album_menu(&self, row: Stateful<Div>, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let shell = cx.weak_entity();
-        let artist = View::Artist(self.library.albums[index].artist.clone());
+        let album = &self.library.albums[index];
+        let (name, title) = (album.artist.clone(), album.title.clone());
+        let artist = View::Artist(name.clone());
+        let clicked: Clicked = Rc::new(move |this| album_tracks(&this.library, &name, &title));
         let playlists: Vec<(String, String)> =
             self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
         row.context_menu(move |menu, _, _| {
             let artist = artist.clone();
-            menu.item(menu_item(
-                &shell,
-                "Play",
-                Rc::new(move |this, w, cx| {
-                    let tracks = this.album_tracks(index);
-                    this.play(tracks, 0, w, cx)
-                }),
-            ))
-            .item(menu_item(
-                &shell,
-                "Play next",
-                Rc::new(move |this, w, cx| {
-                    let tracks = this.album_tracks(index);
-                    this.enqueue(tracks, true, w, cx)
-                }),
-            ))
-            .item(menu_item(
-                &shell,
-                "Add to queue",
-                Rc::new(move |this, w, cx| {
-                    let tracks = this.album_tracks(index);
-                    this.enqueue(tracks, false, w, cx)
-                }),
-            ))
-            .separator()
-            .map(|menu| playlist_items(menu, &shell, &playlists, None, Rc::new(move |this| this.album_tracks(index))))
-            .item(menu_item(&shell, "Go to artist", Rc::new(move |this, w, cx| this.go(artist.clone(), w, cx))))
+            menu.item(menu_item(&shell, "Play", play_clicked(&clicked)))
+                .item(menu_item(&shell, "Play next", {
+                    let clicked = clicked.clone();
+                    Rc::new(move |this, w, cx| this.enqueue(clicked(this), true, w, cx))
+                }))
+                .item(menu_item(&shell, "Add to queue", {
+                    let clicked = clicked.clone();
+                    Rc::new(move |this, w, cx| this.enqueue(clicked(this), false, w, cx))
+                }))
+                .separator()
+                .map(|menu| playlist_items(menu, &shell, &playlists, None, clicked.clone()))
+                .item(menu_item(&shell, "Go to artist", Rc::new(move |this, w, cx| this.go(artist.clone(), w, cx))))
         })
         .into_any_element()
     }
@@ -3144,23 +3167,13 @@ impl Shell {
     /// Right-click menu for an artist row.
     fn artist_menu(&self, row: Stateful<Div>, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let shell = cx.weak_entity();
+        let name = self.library.artists[index].name.clone();
+        let clicked: Clicked = Rc::new(move |this| artist_tracks(&this.library, &name));
         row.context_menu(move |menu, _, _| {
-            menu.item(menu_item(
-                &shell,
-                "Play all",
-                Rc::new(move |this, w, cx| {
-                    let tracks = this.artist_tracks(index);
-                    this.play(tracks, 0, w, cx)
-                }),
-            ))
-            .item(menu_item(
-                &shell,
-                "Add to queue",
-                Rc::new(move |this, w, cx| {
-                    let tracks = this.artist_tracks(index);
-                    this.enqueue(tracks, false, w, cx)
-                }),
-            ))
+            menu.item(menu_item(&shell, "Play all", play_clicked(&clicked))).item(menu_item(&shell, "Add to queue", {
+                let clicked = clicked.clone();
+                Rc::new(move |this, w, cx| this.enqueue(clicked(this), false, w, cx))
+            }))
         })
         .into_any_element()
     }
@@ -5358,9 +5371,9 @@ impl Shell {
     }
 
     /// The Add to playlist dialog: pick a playlist, or name a new one.
-    fn playlist_picker(&self, tracks: &[usize], p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn playlist_picker(&self, tracks: &[TrackKey], p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let what = match tracks {
-            [one] => self.library.tracks.get(*one).map(|t| t.title.clone()).unwrap_or_default(),
+            [one] => self.library.by_key.get(one).map(|&i| self.library.tracks[i].title.clone()).unwrap_or_default(),
             many => plural(many.len(), "track"),
         };
         let rows: Vec<_> = self
@@ -5385,6 +5398,7 @@ impl Shell {
                             this.add_to_playlist(&id, tracks, cx);
                         }
                         this.focus.focus(window, cx);
+                        cx.notify();
                     }))
                     .child(Icon::new(Lucide::ListMusic).text_color(p.on_surface_variant))
                     .child(div().flex_1().min_w_0().truncate().child(list.name.clone()))
@@ -5445,6 +5459,13 @@ impl Shell {
                                     .rounded(ButtonRounded::Size(px(20.)))
                                     .label("Create and add")
                                     .on_click(cx.listener(|this, _, window, cx| {
+                                        // No empty playlist for tracks that have left the library.
+                                        if this.adding.as_ref().is_some_and(|t| held_tracks(&this.library, t).is_empty()) {
+                                            this.adding = None;
+                                            this.focus.focus(window, cx);
+                                            cx.notify();
+                                            return;
+                                        }
                                         // Needs a name; stays open until there is one.
                                         if let Some(id) = this.create_playlist(window, cx) {
                                             if let Some(tracks) = this.adding.take() {
@@ -8035,6 +8056,23 @@ fn seek_redraw(every_frame: bool, width: f32, secs: u32, speed: f32) -> Option<D
     Some(Duration::from_secs_f32(wait))
 }
 
+/// Where these tracks are in the library now. Ones it does not hold are left out.
+fn held_tracks(library: &Library, keys: &[TrackKey]) -> Vec<usize> {
+    keys.iter().filter_map(|key| library.by_key.get(key).copied()).collect()
+}
+
+/// Library indices of an album's tracks, found the way its page finds it.
+fn album_tracks(library: &Library, artist: &str, title: &str) -> Vec<usize> {
+    let album = library.albums.iter().find(|a| a.artist == artist && a.title == title);
+    album.map(|a| a.tracks.clone()).unwrap_or_default()
+}
+
+/// Library indices of an artist's tracks, album by album.
+fn artist_tracks(library: &Library, name: &str) -> Vec<usize> {
+    let artist = library.artists.iter().find(|a| a.name == name);
+    artist.into_iter().flat_map(|a| &a.albums).flat_map(|&i| library.albums[i].tracks.iter().copied()).collect()
+}
+
 /// The entries of a server's playlist that the library does not hold, each
 /// once, in the order they first come up.
 fn unknown_tracks(known: &HashMap<TrackKey, usize>, entries: &[Track]) -> Vec<Track> {
@@ -8110,8 +8148,8 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Duration, HashMap, Locator, QUIET_ENERGY, Thinned, Track, TrackKey, colour_pieces, drifted, mixed, seek_redraw, thin_out,
-        unknown_tracks,
+        Duration, HashMap, Library, Locator, QUIET_ENERGY, Thinned, Track, TrackKey, album_tracks, artist_tracks, colour_pieces,
+        drifted, held_tracks, mixed, seek_redraw, thin_out, unknown_tracks,
     };
 
     #[test]
@@ -8211,9 +8249,8 @@ mod tests {
         assert_eq!(seek_redraw(false, 0., 280, 1.), longest, "a bar that was never laid out");
     }
 
-    #[test]
-    fn songs_new_to_the_library_are_added_once() {
-        let song = |id: &str| Track {
+    fn song(id: &str) -> Track {
+        Track {
             source_id: "src".into(),
             locator: Locator::Subsonic(id.into()),
             title: id.into(),
@@ -8232,11 +8269,45 @@ mod tests {
             sample_rate: None,
             gain_track: None,
             gain_album: None,
-        };
+        }
+    }
+
+    #[test]
+    fn songs_new_to_the_library_are_added_once() {
         let known: HashMap<TrackKey, usize> = [(song("1").key(), 0)].into();
         let entries = [song("1"), song("2"), song("2"), song("3")];
         let new: Vec<String> = unknown_tracks(&known, &entries).into_iter().map(|t| t.title).collect();
         assert_eq!(new, ["2", "3"]);
         assert!(unknown_tracks(&known, &[song("1")]).is_empty());
+    }
+
+    #[test]
+    fn an_open_menu_keeps_to_what_was_clicked() {
+        let by = |id: &str, artist: &str, album: &str| Track {
+            album_artist: artist.into(),
+            album: album.into(),
+            ..song(id)
+        };
+        let songs = [by("2", "Mira", "Tide"), by("3", "Mira", "Tide"), by("4", "Oak", "Tide")];
+        let clicked = [songs[1].key()];
+        let before = Library::build(songs.to_vec());
+        // A playlist brings in a song that sorts in front of all the others.
+        let mut more = songs.to_vec();
+        more.push(by("1", "Abel", "First"));
+        let after = Library::build(more);
+        let titles = |tracks: Vec<usize>, library: &Library| -> Vec<String> {
+            tracks.into_iter().map(|i| library.tracks[i].title.clone()).collect()
+        };
+        assert_ne!(held_tracks(&before, &clicked), held_tracks(&after, &clicked), "the song has moved");
+        for library in [&before, &after] {
+            assert_eq!(titles(held_tracks(library, &clicked), library), ["3"]);
+            assert_eq!(titles(album_tracks(library, "Mira", "Tide"), library), ["2", "3"]);
+            assert_eq!(titles(artist_tracks(library, "Oak"), library), ["4"]);
+        }
+        // What has left the library gives nothing to act on.
+        let empty = Library::default();
+        assert!(held_tracks(&empty, &clicked).is_empty());
+        assert!(album_tracks(&empty, "Mira", "Tide").is_empty());
+        assert!(artist_tracks(&empty, "Oak").is_empty());
     }
 }
