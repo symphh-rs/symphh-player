@@ -1350,7 +1350,15 @@ impl Shell {
                             kept.forget(&id);
                         }
                     }
-                    Err(err) => this.notice = Some(format!("Could not load the playlist: {err:#}")),
+                    // On any other page the notice would come out of nowhere.
+                    Err(err) => {
+                        let open = View::ServerPlaylist { source: source.id.clone(), id: id.clone() };
+                        if this.view == open {
+                            this.notice = Some(format!("Could not load the playlist: {err:#}"));
+                        } else {
+                            log::warn!("playlist {id} from {}: {err:#}", source.id);
+                        }
+                    }
                 }
             })
             .ok();
