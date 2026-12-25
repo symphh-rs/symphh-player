@@ -50,9 +50,9 @@ the server's playlists from sympHH as they are on the server.
 - `getPlaylist` returns full song objects with the same ids and fields as the
   `search3` call the library sync already uses. There is no paging.
 - A server playlist may hold the same song more than once.
-- Track rows, right-click menus and `play` all take a position in the
-  library, not a track. The library is read at launch, on Rescan, and when a
-  source is added or switched on.
+- When this was designed, track rows, right-click menus and `play` all took a
+  position in the library, not a track. The library is read at launch, on
+  Rescan, and when a source is added or switched on.
 - The app cannot tell Navidrome from another Subsonic server.
 
 ## Approaches
@@ -60,7 +60,7 @@ the server's playlists from sympHH as they are on the server.
 1. **Live, in memory, feeding the library (chosen).** Fetch the list and each
    playlist from the server when needed and hold them in memory. Songs the
    library does not know yet are added to that server's tracks and the library
-   is rebuilt, so rows, menus and playback work unchanged.
+   is rebuilt, so rows and playback go on working by library position.
 2. **Copy into the user's own playlists.** Rejected: a copy is stale as soon
    as a smart playlist changes, and it writes server data into the file that
    holds likes.
@@ -106,6 +106,36 @@ the feature too; the "Smart" mark needs Navidrome.
 **Words elsewhere.** The Playlists page subtitle and the README's lines about
 playlists say that the user's own playlists are kept on this computer and
 that server playlists are shown as the server has them.
+
+## Changed while building
+
+Decisions made after this design was approved. Where they differ from the
+text above, these are what the code does.
+
+- **Menus find what was clicked by identity.** A playlist answer that brings
+  new songs rebuilds the library, which moves every position after them. A
+  right-click menu or the "Add to playlist" dialog left open across that
+  could act on the wrong song, and "Add to…" would save it. Track menus and
+  the dialog now hold track keys; album and artist menus hold names.
+- **"Loading…" only while a request is under way.** A playlist that has never
+  been fetched and has no request under way reads "It could not be loaded.
+  Press Refresh to try again."
+- **A playlist whose songs the library does not hold says why.** While its
+  server is being read: "Its songs will show once this server's library has
+  been read." When the server's library has never been read: "This server's
+  library could not be read. Press Rescan for it on the Sources page."
+- **A playlist that answers for a server never read starts a sync of it**,
+  unless one is running. A failed sync at launch would otherwise leave every
+  playlist of that server blank for the session.
+- **After a sync, the open server playlist is fetched again**, so songs only
+  it brought in are not lost.
+- **Until a playlist has been fetched, its count is the server's own**, not 0.
+- **A failed fetch raises its notice only while that playlist is open.**
+- **Reading a JSON reply is limited to three minutes**, so a connection that
+  goes silent cannot lock a playlist until the app is restarted.
+- **A list opened from the Playlists page starts at its top.** This applies to
+  Liked songs and the user's own playlists as well.
+- **"On {host}" leaves out a sign-in** typed into the server address.
 
 ## Left to the builder
 
