@@ -28,6 +28,10 @@ gpui_kit::assets::icon_assets!(
         Music,
         LayoutGrid,
         List,
+        Lock,
+        LockOpen,
+        RotateCcw,
+        SlidersHorizontal,
     ]
 );
 

@@ -4,7 +4,9 @@
 
 mod app;
 mod assets;
+mod backdrop;
 mod config;
+mod drawing;
 mod library;
 mod material;
 mod media;

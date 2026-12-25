@@ -23,7 +23,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::config::{self, Collections, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::backdrop::{self, Mood};
+use crate::drawing::{self, Motion};
+use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
 use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
@@ -342,8 +344,78 @@ enum TranslationState {
     Failed,
 }
 
-/// Text size of the sung line under the visualiser.
-const VISUAL_LYRIC_SIZE: f32 = 30.;
+/// Height of the visualiser's strip of controls along the bottom.
+const VISUAL_STRIP: f32 = 88.;
+
+/// Width of the visualiser's panel of options, and the margin around it.
+const VISUAL_PANEL: f32 = 336.;
+const VISUAL_PANEL_MARGIN: f32 = 16.;
+
+/// How long the visualiser's backdrop takes to change over.
+const BACKDROP_FADE: Duration = Duration::from_millis(900);
+
+/// The visualiser's styles and their names, in the order the menu has them.
+const STYLES: [(Visualizer, &str); 12] = [
+    (Visualizer::Ring, "Ring"),
+    (Visualizer::RingBands, "Spokes"),
+    (Visualizer::Halo, "Halo"),
+    (Visualizer::Bars, "Bars"),
+    (Visualizer::Line, "Line"),
+    (Visualizer::Fill, "Fill"),
+    (Visualizer::Wave, "Wave"),
+    (Visualizer::Ridges, "Ridges"),
+    (Visualizer::Dots, "Dots"),
+    (Visualizer::Led, "LED"),
+    (Visualizer::AsciiBars, "ASCII bars"),
+    (Visualizer::AsciiWave, "ASCII line"),
+];
+
+/// The sizes the visualiser's lyrics are set in, which depend on their room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LyricFit {
+    /// Text size of the lines, and the height of a row of it.
+    size: f32,
+    text: f32,
+    /// Room between one line and the next.
+    gap: f32,
+    /// What the sung line has under it: its reading and its English.
+    extra: f32,
+}
+
+impl LyricFit {
+    /// Set `lines` lines as large as suits a room of `width` by `height`.
+    /// Beside the drawing (`beside`) long lines may take several rows.
+    /// `under` is what the sung line carries, as a share of the text size.
+    fn new(lines: usize, beside: bool, (width, height): (f32, f32), furigana: bool, under: f32) -> Self {
+        let step = (lines / 2).min(3);
+        let at = |size: f32| Self {
+            size,
+            text: if furigana { size * 1.2 + ruby_height(size) } else { size * 1.24 },
+            gap: size * if beside { [0.8, 0.75, 0.65, 0.55][step] } else { 0.42 },
+            extra: under * size,
+        };
+        let largest = if beside {
+            (height * [0.092, 0.076, 0.064, 0.054][step]).min(width * 0.064).clamp(20., 96.)
+        } else {
+            (height * [0.1, 0.085, 0.074, 0.064][step]).clamp([26., 24., 22., 20.][step], 60.)
+        };
+        let fit = at(largest);
+        // Some lines beside the drawing will need a second row.
+        let rows = if beside { 1.3 } else { 1. };
+        let needed = lines as f32 * (rows * fit.text + fit.gap) + 2. * fit.extra;
+        if needed <= height { fit } else { at((largest * height / needed).max(13.)) }
+    }
+
+    /// Height of a line that takes `rows` rows.
+    fn line(&self, rows: usize) -> f32 {
+        rows as f32 * self.text + self.gap
+    }
+
+    /// Height of `lines` lines of one row, with the sung one in the exact middle.
+    fn height(&self, lines: usize) -> f32 {
+        lines as f32 * self.line(1) + 2. * self.extra
+    }
+}
 
 /// Text size of the furigana over text of `size`.
 fn ruby_size(size: f32) -> f32 {
@@ -467,6 +539,29 @@ pub struct Shell {
     visualizer_open: bool,
     /// The visualiser's bottom controls stay visible until then.
     visual_controls_until: std::time::Instant,
+    /// The visualiser's panel of options is open, which keeps the controls up.
+    visual_options: bool,
+    /// The visualiser is locked: it only offers to be unlocked again.
+    visual_locked: bool,
+    /// Which lyric line is in the middle, with a fraction while the lines move.
+    visual_lyric_at: Option<f32>,
+    /// Where the ring stands, from -1.0 (left) to 1.0 (right).
+    visual_ring_at: f32,
+    /// The menu of visualiser styles is open.
+    visual_styles: bool,
+    /// The layout before it was reset, and whether lyrics were on.
+    visual_undo: Option<(VisualLayout, bool)>,
+    /// What the Halo, Ridges, LED and Dots styles remember of the music.
+    halo_trail: crate::visualizer::Trail,
+    ridge_trail: crate::visualizer::Trail,
+    peaks: crate::visualizer::Peaks,
+    beats: crate::visualizer::Beats,
+    /// The picture behind the visualiser, the one it replaces while it fades
+    /// in, and since when it does. `backdrop_key` is what it was made from.
+    backdrop: Option<std::sync::Arc<RenderImage>>,
+    backdrop_before: Option<std::sync::Arc<RenderImage>>,
+    backdrop_since: std::time::Instant,
+    backdrop_key: Option<(PathBuf, Mood)>,
     /// Which Settings tab is showing.
     settings_tab: usize,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
@@ -748,6 +843,20 @@ impl Shell {
             focus: cx.focus_handle(),
             visualizer_open: false,
             visual_controls_until: std::time::Instant::now(),
+            visual_options: false,
+            visual_locked: false,
+            visual_lyric_at: None,
+            visual_ring_at: 0.,
+            visual_styles: false,
+            visual_undo: None,
+            halo_trail: crate::visualizer::Trail::new(1. / 60., drawing::HALO_LAYERS * drawing::HALO_LAG),
+            ridge_trail: crate::visualizer::Trail::new(drawing::RIDGE_EVERY, drawing::RIDGES),
+            peaks: Default::default(),
+            beats: Default::default(),
+            backdrop: None,
+            backdrop_before: None,
+            backdrop_since: std::time::Instant::now(),
+            backdrop_key: None,
             settings_tab: 0,
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
@@ -2722,6 +2831,8 @@ impl Shell {
             return;
         }
         self.visualizer_open = true;
+        self.visual_lyric_at = None;
+        self.visual_ring_at = across(self.settings.visual_layout.ring);
         self.mode_animates = false;
         // What it covers isn't drawn, so the keyboard can't stay with it.
         self.focus.focus(window, cx);
@@ -2755,6 +2866,10 @@ impl Shell {
     /// Close the visualiser. Fullscreen is left as the user has it.
     fn close_visualizer(&mut self, cx: &mut Context<Self>) {
         self.visualizer_open = false;
+        self.visual_options = false;
+        self.visual_styles = false;
+        self.visual_locked = false;
+        self.visual_undo = None;
         cx.notify();
     }
 
@@ -2771,6 +2886,15 @@ impl Shell {
             return;
         }
         if self.visualizer_open {
+            // One step back at a time: the style menu, the options, the lock.
+            if std::mem::take(&mut self.visual_styles)
+                || std::mem::take(&mut self.visual_options)
+                || std::mem::take(&mut self.visual_locked)
+            {
+                self.show_visual_controls(cx);
+                cx.notify();
+                return;
+            }
             // First Escape leaves fullscreen but keeps the visualiser filling
             // the window; the next one (or the only one, if already windowed) closes it.
             if window.is_fullscreen() {
@@ -4045,10 +4169,11 @@ impl Shell {
         let source = self.source(&track.source_id).map(|s| s.label().to_string());
         let length = (track.secs > 0).then(|| format_time(track.secs));
         // The circular styles already show the cover in their middle; the
-        // others get it here, at the right end of the band.
-        let circular = matches!(self.settings.visualizer, Visualizer::Ring | Visualizer::RingBands);
+        // others get it here, somewhere along the band.
         let art_size = self.visual_info_height() - 48.;
-        let art = (!circular).then(|| cover(track.cover.as_ref(), &track.album, px(art_size), px(16.)));
+        let art = (!is_ring(self.settings.visualizer))
+            .then(|| cover(track.cover.as_ref(), &track.album, px(art_size), px(16.)));
+        let place = self.settings.visual_layout.cover;
         let frame = |text: Div| {
             h_flex()
                 .flex_none()
@@ -4057,8 +4182,13 @@ impl Shell {
                 .pt_8()
                 .gap_8()
                 .items_start()
-                .child(text)
-                .children(art)
+                .map(|d| match (art, place) {
+                    (Some(art), Across::Left) => d.child(art).child(text),
+                    // As much room after the cover as the text has before it.
+                    (Some(art), Across::Centre) => d.child(text).child(art).child(div().flex_1()),
+                    (Some(art), Across::Right) => d.child(text).child(art),
+                    (None, _) => d.child(text),
+                })
                 .into_any_element()
         };
         let band = v_flex()
@@ -4131,79 +4261,582 @@ impl Shell {
         frame(band.child(credit).child(readout))
     }
 
-    /// Height of the lyric band: taller when a translation line is on, and
-    /// when the song's kanji carry their readings.
-    fn visual_lyric_height(&self) -> f32 {
-        let translation = if self.settings.visual_translation && !self.lyric_translations.is_empty() { 32. } else { 0. };
-        96. + translation + if self.has_furigana() { ruby_height(VISUAL_LYRIC_SIZE) } else { 0. }
-    }
-
     /// Whether furigana are on and some line of these lyrics has them.
     fn has_furigana(&self) -> bool {
         self.settings.furigana && self.lyric_ruby.iter().any(Option::is_some)
     }
 
-    /// The line being sung, under the visualiser. Only for timed lyrics; the
-    /// space stays reserved between lines so the drawing doesn't jump.
-    fn visual_lyric(&self, p: Palette) -> Option<AnyElement> {
+    /// What the sung line has under it in the visualiser: its reading and its
+    /// English, each if it is on and these lyrics have it.
+    fn visual_lyric_extras(&self) -> (bool, bool) {
+        let any = |lines: &[Option<String>]| lines.iter().any(Option::is_some);
+        (
+            self.settings.romanize_lyrics && any(&self.lyric_readings),
+            self.settings.visual_translation && any(&self.lyric_translations),
+        )
+    }
+
+    /// The sizes of the visualiser's lyrics in a room of `room`, or `None`
+    /// when there are none to show. Only timed lyrics can be followed.
+    fn visual_lyric_fit(&self, room: (f32, f32)) -> Option<LyricFit> {
+        self.visual_lyric_at.filter(|_| self.settings.visual_lyrics)?;
+        let layout = self.settings.visual_layout;
+        let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
+        let (reading, english) = self.visual_lyric_extras();
+        let under = if reading { 0.8 } else { 0. } + if english { 0.95 } else { 0. };
+        Some(LyricFit::new(layout.lines(), beside, room, self.has_furigana(), under))
+    }
+
+    /// The lyrics beside, above or below the visualiser, the sung line in the
+    /// middle of a box `height` high.
+    fn visual_lyrics(&self, fit: LyricFit, (width, height): (f32, f32), window: &Window, p: Palette) -> Option<AnyElement> {
         let Lyrics::Ready(lines) = &self.lyrics else { return None };
-        if !lines.iter().any(|l| l.at.is_some()) {
-            return None;
-        }
-        let now = current_lyric(lines, self.exact_position());
-        let text = now.map(|i| lines[i].text.clone()).unwrap_or_default();
-        let reading =
-            now.and_then(|i| self.lyric_readings.get(i).cloned().flatten()).filter(|_| self.settings.romanize_lyrics);
-        let english = now
-            .and_then(|i| self.lyric_translations.get(i).cloned().flatten())
-            .filter(|_| self.settings.visual_translation);
+        let layout = self.settings.visual_layout;
+        let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
         let furigana = self.has_furigana();
-        let ruby = now.and_then(|i| self.lyric_ruby.get(i).cloned().flatten()).filter(|_| furigana);
-        let line = div().max_w_full().font_family(DISPLAY_FONT);
+        let (reading, english) = self.visual_lyric_extras();
+        let LyricFit { size, extra, .. } = fit;
+        // How many rows a line takes, as it will be wrapped.
+        const MOST: usize = 3;
+        let mut weight = font(DISPLAY_FONT);
+        weight.weight = FontWeight::MEDIUM;
+        let shape = |line: usize, wrap: Option<Pixels>| {
+            let text = &lines[line].text;
+            let run = TextRun {
+                len: text.len(),
+                font: weight.clone(),
+                color: p.on_surface,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_text(text.clone().into(), px(size), &[run], wrap, None).unwrap_or_default()
+        };
+        let tall = |line: usize| {
+            if !beside || lines[line].text.is_empty() {
+                return fit.line(1);
+            }
+            let rows: usize = shape(line, Some(px(width))).iter().map(|line| line.wrap_boundaries().len() + 1).sum();
+            fit.line(rows.clamp(1, MOST))
+        };
+        // Above or below the drawing a line has one row: a long one is set
+        // smaller rather than cut off.
+        let size_of = |line: usize| {
+            if beside || lines[line].text.is_empty() {
+                return size;
+            }
+            let long = shape(line, None).iter().map(|line| f32::from(line.width())).fold(0., f32::max);
+            size * (width * 0.98 / long.max(1.)).clamp(0.5, 1.)
+        };
+        let rows = crate::visualizer::lyric_rows(self.visual_lyric_at?, layout.lines(), lines.len(), tall, extra);
+        let aligned = move |d: Div| if beside { d.items_start() } else { d.items_center().text_center() };
         Some(
-            v_flex()
-                .flex_none()
-                .h(px(self.visual_lyric_height()))
-                .px_12()
-                .items_center()
-                .justify_center()
-                .child(match ruby {
-                    Some(pieces) => line.overflow_hidden().child(ruby_line(pieces, VISUAL_LYRIC_SIZE)),
-                    None => line
-                        // Keeps lines without kanji level with those that have them.
-                        .when(furigana, |d| d.pt(px(ruby_height(VISUAL_LYRIC_SIZE))))
-                        .text_size(px(VISUAL_LYRIC_SIZE))
-                        .line_height(px(VISUAL_LYRIC_SIZE * if furigana { 1.2 } else { 4. / 3. }))
-                        .text_center()
-                        .truncate()
-                        .child(text),
-                })
-                .children(reading.map(|reading| {
-                    div().max_w_full().text_sm().text_color(p.on_surface_variant).truncate().child(reading)
-                }))
-                .children(english.map(|english| {
-                    div().max_w_full().pt_1().text_size(px(18.)).italic().truncate().child(english)
+            div()
+                .relative()
+                .w_full()
+                .h(px(height))
+                .overflow_hidden()
+                .children(rows.into_iter().map(|at| {
+                    let ruby = self.lyric_ruby.get(at.line).cloned().flatten().filter(|_| furigana);
+                    let line = div().max_w_full().font_family(DISPLAY_FONT).font_weight(FontWeight::MEDIUM);
+                    let under = |on: bool, lines: &[Option<String>], share: f32, tall: f32| {
+                        lines.get(at.line).cloned().flatten().filter(|_| on).map(|text| {
+                            div()
+                                .max_w_full()
+                                .text_size(px((size * share).max(12.)))
+                                .line_height(px(size * tall))
+                                .truncate()
+                                .child(text)
+                        })
+                    };
+                    let (top, tall) = (height / 2. + at.top, tall(at.line) + extra * at.sung);
+                    let text = size_of(at.line);
+                    // Too long for the room: it fades out towards the edge.
+                    let inside = (top.min(height - top - tall) / (size * 1.2) + 1.).clamp(0., 1.);
+                    aligned(v_flex())
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(top))
+                        .h(px(tall))
+                        .justify_center()
+                        .opacity(at.strength * if beside { inside } else { 1. })
+                        .child(match ruby {
+                            Some(pieces) => {
+                                line.overflow_hidden().child(ruby_line(pieces, text).when(beside, |d| d.flex_wrap()))
+                            }
+                            None => line
+                                // Keeps lines without kanji level with those that have them.
+                                .when(furigana && !beside, |d| d.pt(px(ruby_height(size))))
+                                .text_size(px(text))
+                                .line_height(px(size * if furigana { 1.2 } else { 1.24 }))
+                                .map(|d| if beside { d.line_clamp(MOST) } else { d.truncate() })
+                                .child(lines[at.line].text.clone()),
+                        })
+                        // Opens up under the line as it becomes the sung one.
+                        .children((at.sung > 0. && extra > 0.).then(|| {
+                            aligned(v_flex())
+                                .w_full()
+                                .flex_none()
+                                .h(px(extra * at.sung))
+                                .overflow_hidden()
+                                .opacity((at.sung * 2. - 1.).max(0.))
+                                .text_color(p.on_surface_variant)
+                                .children(under(reading, &self.lyric_readings, 0.5, 0.8))
+                                .children(under(english, &self.lyric_translations, 0.6, 0.95).map(|d| d.italic()))
+                        }))
                 }))
                 .into_any_element(),
         )
     }
 
+    /// Change something about the visualiser from its options.
+    fn set_visual(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        change(&mut self.settings);
+        self.visual_undo = None;
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Put the cover and the lyrics back where they start out, or, right
+    /// after that, back to how they were.
+    fn reset_visual_layout(&mut self, cx: &mut Context<Self>) {
+        let undo = match self.visual_undo {
+            Some((layout, lyrics)) => {
+                (self.settings.visual_layout, self.settings.visual_lyrics) = (layout, lyrics);
+                None
+            }
+            None => {
+                let before = (self.settings.visual_layout, self.settings.visual_lyrics);
+                self.settings.reset_visual_layout();
+                Some(before)
+            }
+        };
+        self.visual_undo = undo;
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Go `steps` styles further in the menu's order.
+    fn step_style(&mut self, steps: isize, cx: &mut Context<Self>) {
+        let at = STYLES.iter().position(|(style, _)| *style == self.settings.visualizer).unwrap_or(0) as isize;
+        let (style, _) = STYLES[(at + steps).rem_euclid(STYLES.len() as isize) as usize];
+        self.set_visual(|settings| settings.visualizer = style, cx);
+        self.show_visual_controls(cx);
+    }
+
+    /// See to it that the backdrop is made from the playing track's cover,
+    /// and let the one before go once it is covered.
+    fn renew_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backdrop_since.elapsed() < BACKDROP_FADE {
+            window.request_animation_frame();
+        } else if let Some(before) = self.backdrop_before.take() {
+            cx.drop_image(before, Some(window));
+        }
+        let mood = Mood {
+            dark: Theme::global(cx).is_dark(),
+            grey: self.settings.color_style == ColorStyle::Mono,
+        };
+        let cover = self.current().and_then(|track| track.cover.clone()).filter(|_| self.settings.backdrop());
+        let key = cover.map(|path| (path, mood));
+        if self.backdrop_key == key {
+            return;
+        }
+        self.backdrop_key = key.clone();
+        let Some((path, mood)) = key.clone() else {
+            return self.show_backdrop(None, window, cx);
+        };
+        let made = cx.background_executor().spawn(async move { backdrop::make(&path, mood) });
+        cx.spawn_in(window, async move |this, cx| {
+            let made = made.await;
+            this.update_in(cx, |this, window, cx| {
+                // Skip if another track's cover took over meanwhile.
+                if this.backdrop_key == key {
+                    this.show_backdrop(made, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_backdrop(
+        &mut self,
+        picture: Option<std::sync::Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(before) = std::mem::replace(&mut self.backdrop_before, self.backdrop.take()) {
+            cx.drop_image(before, Some(window));
+        }
+        self.backdrop = picture;
+        self.backdrop_since = std::time::Instant::now();
+        cx.notify();
+    }
+
+    /// The backdrop, a little larger than the window so that it can drift.
+    fn visual_backdrop(&self, viewport: Size<Pixels>) -> Div {
+        const SPARE: f32 = 0.07;
+        let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
+        let (x, y) = (self.visual_turn.sin(), self.visual_turn.cos());
+        let shown = |picture: std::sync::Arc<RenderImage>, strength: f32| {
+            img(ImageSource::Render(picture))
+                .absolute()
+                .left(px(w * SPARE / 2. * (x - 1.)))
+                .top(px(h * SPARE / 2. * (y - 1.)))
+                .w(px(w * (1. + SPARE)))
+                .h(px(h * (1. + SPARE)))
+                .object_fit(ObjectFit::Fill)
+                .opacity(strength)
+        };
+        let done = (self.backdrop_since.elapsed().as_secs_f32() / BACKDROP_FADE.as_secs_f32()).min(1.);
+        // The old one stays whole under the new one, or fades to nothing by itself.
+        let before = if self.backdrop.is_some() { 1. } else { 1. - done };
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .children(self.backdrop_before.clone().filter(|_| done < 1.).map(|picture| shown(picture, before)))
+            .children(self.backdrop.clone().map(|picture| shown(picture, done)))
+    }
+
+    /// What `style` needs to know of the last moments.
+    fn visual_motion(&self, style: Visualizer) -> Motion {
+        match style {
+            Visualizer::Halo => Motion::Halo(self.halo_trail.frames().cloned().collect()),
+            Visualizer::Ridges => Motion::Ridges {
+                past: self.ridge_trail.frames().cloned().collect(),
+                part: self.ridge_trail.part(),
+                number: self.ridge_trail.taken(),
+            },
+            Visualizer::Dots => Motion::Beats(self.beats.ages().to_vec()),
+            Visualizer::Led => Motion::Peaks(self.peaks.marks()),
+            _ => Motion::None,
+        }
+    }
+
+    /// What `style` is drawn with: colours that flow, or one.
+    fn visual_ink(&self, style: Visualizer, p: Palette) -> Ink {
+        if self.settings.visual_gradient && has_flow(style) {
+            Ink::Flow { colours: self.flow.shown().clone(), drift: self.visual_drift }
+        } else if style == Visualizer::Wave {
+            Ink::Single(self.accent.shown().first().copied().unwrap_or(p.primary))
+        } else {
+            Ink::Single(p.primary)
+        }
+    }
+
+    /// The menu of styles, each with a small picture of itself in the playing
+    /// track's colours.
+    fn visual_style_menu(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        const PICTURE: (f32, f32) = (148., 84.);
+        let sample = drawing::sample_levels(0.);
+        // The Wave style draws waveforms, not levels.
+        let waves: Vec<f32> = WAVE_LAYERS
+            .iter()
+            .enumerate()
+            .flat_map(|(n, layer)| {
+                (0..WAVE_POINTS).map(move |i| {
+                    let x = i as f32 / WAVE_POINTS as f32 * std::f32::consts::TAU;
+                    let ends = (x / 2.).sin();
+                    layer.height * ends * ((x * 3. + n as f32).sin() * 0.7 + (x * 7. + n as f32 * 2.).sin() * 0.3)
+                })
+            })
+            .collect();
+        let cards = STYLES.iter().enumerate().map(|(n, (style, label))| {
+            let (style, picked) = (*style, *style == self.settings.visualizer);
+            let drawing = Drawing {
+                style,
+                levels: if style == Visualizer::Wave { waves.clone() } else { sample.clone() },
+                motion: Motion::sample(style),
+                ink: self.visual_ink(style, p),
+                turn: 0.4,
+                p,
+            };
+            let radius = PICTURE.1 * 0.84 * drawing.cover_radius();
+            let track = self.current().filter(|_| is_ring(style));
+            v_flex()
+                .id(("visual-style", n))
+                .p_2()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(16.))
+                .cursor_pointer()
+                .map(|d| {
+                    if picked {
+                        d.bg(p.secondary_container).text_color(p.on_secondary_container)
+                    } else {
+                        d.hover(|s| s.bg(p.hover()))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_visual(|settings| settings.visualizer = style, cx)))
+                .child(
+                    div()
+                        .relative()
+                        .w(px(PICTURE.0))
+                        .h(px(PICTURE.1))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(p.surface)
+                        .child(
+                            canvas(|_, _, _| (), move |bounds, _, window, _| drawing.paint(bounds, window))
+                                .absolute()
+                                .top(px(PICTURE.1 * 0.08))
+                                .bottom(px(PICTURE.1 * 0.08))
+                                .left(px(10.))
+                                .right(px(10.)),
+                        )
+                        .children(track.map(|t| {
+                            div().absolute().inset_0().flex().items_center().justify_center().child(cover(
+                                t.cover.as_ref(),
+                                &t.album,
+                                px(radius * 2. - 3.),
+                                px(radius),
+                            ))
+                        })),
+                )
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(*label))
+        });
+        div()
+            .id("visual-style-menu")
+            .occlude()
+            .p_3()
+            .rounded(px(24.))
+            .bg(p.surface_container)
+            .grid()
+            .grid_cols(4)
+            .gap_1()
+            .children(cards)
+            .into_any_element()
+    }
+
+    /// The visualiser's options, beside the drawing so that every change
+    /// shows at once.
+    fn visual_options_panel(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        const PLACES: [(Across, &str); 3] =
+            [(Across::Left, "Left"), (Across::Centre, "Centre"), (Across::Right, "Right")];
+        const LINES: [(u8, &str); 5] = [(0, "Off"), (1, "1"), (3, "3"), (5, "5"), (7, "7")];
+        const AROUND: [(LyricPlace, &str); 4] = [
+            (LyricPlace::Left, "Left"),
+            (LyricPlace::Right, "Right"),
+            (LyricPlace::Above, "Above"),
+            (LyricPlace::Below, "Below"),
+        ];
+        let settings = &self.settings;
+        let (layout, style) = (settings.visual_layout, settings.visualizer);
+        let ring = is_ring(style);
+        let group = |title: &'static str| {
+            v_flex()
+                .gap_2()
+                .child(div().font_family(DISPLAY_FONT).font_weight(FontWeight::MEDIUM).text_color(p.primary).child(title))
+        };
+        let named = |label: &'static str, control: ButtonGroup| {
+            v_flex()
+                .gap_1p5()
+                .child(div().text_sm().text_color(p.on_surface_variant).child(label))
+                .child(control.w_full())
+        };
+        let switch = |id: &'static str,
+                      label: &'static str,
+                      on: bool,
+                      usable: bool,
+                      set: fn(&mut Settings, bool),
+                      cx: &mut Context<Self>| {
+            h_flex()
+                .h(px(36.))
+                .gap_4()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().when(!usable, |d| d.text_color(p.outline)).child(label))
+                .child(
+                    Switch::new(id).checked(on).disabled(!usable).accessibility_label(label).on_click(cx.listener(
+                        move |this, on: &bool, _, cx| {
+                            // The lyrics panel lines up afresh when its lines change height.
+                            this.lyric_line = None;
+                            this.set_visual(|settings| set(settings, *on), cx);
+                        },
+                    )),
+                )
+        };
+
+        let place = if ring { layout.ring } else { layout.cover };
+        let cover_shows = ring || settings.visual_info;
+        let lines = if settings.visual_lyrics { layout.lines() as u8 } else { 0 };
+        let cover_group = group("Cover art")
+            .child(
+                choices("visual-cover-place", &PLACES, place, cover_shows, cx.listener(move |this, place, _, cx| {
+                    let place = *place;
+                    this.set_visual(
+                        |settings| {
+                            let layout = &mut settings.visual_layout;
+                            *(if ring { &mut layout.ring } else { &mut layout.cover }) = place;
+                        },
+                        cx,
+                    )
+                }))
+                .w_full(),
+            )
+            .children((!cover_shows).then(|| {
+                div().text_xs().text_color(p.on_surface_variant).child("Turn on track details to see the cover.")
+            }));
+        let lyric_group = group("Lyrics")
+            .child(named(
+                "Lines",
+                choices("visual-lyric-lines", &LINES, lines, true, cx.listener(|this, lines: &u8, _, cx| {
+                    let lines = *lines;
+                    this.set_visual(
+                        |settings| {
+                            settings.visual_lyrics = lines > 0;
+                            if lines > 0 {
+                                settings.visual_layout.lyric_lines = lines;
+                            }
+                        },
+                        cx,
+                    )
+                })),
+            ))
+            .child(named(
+                "Position",
+                choices(
+                    "visual-lyric-place",
+                    &AROUND,
+                    layout.lyrics,
+                    settings.visual_lyrics,
+                    cx.listener(|this, place: &LyricPlace, _, cx| {
+                        let place = *place;
+                        this.set_visual(|settings| settings.visual_layout.lyrics = place, cx)
+                    }),
+                ),
+            ))
+            .child(v_flex().child(switch(
+                "visual-reading",
+                "Romanised reading",
+                settings.romanize_lyrics,
+                settings.visual_lyrics,
+                |settings, on| settings.romanize_lyrics = on,
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .when(!settings.visual_lyrics, |d| d.text_color(p.outline))
+                            .child("English translation"),
+                    )
+                    .child(
+                        Switch::new("visual-translation")
+                            .checked(settings.visual_translation)
+                            .disabled(!settings.visual_lyrics)
+                            .accessibility_label("English translation")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.set_visual(|settings| settings.visual_translation = on, cx);
+                                // Turning it on fetches English for this song if it isn't there yet.
+                                let needs = this.lyric_translations.is_empty()
+                                    && this.translation != TranslationState::Working;
+                                if on && needs {
+                                    this.toggle_translation(false, cx);
+                                }
+                            })),
+                    ),
+            ));
+        let show_group = group("Show")
+            .gap_0()
+            .child(switch(
+                "visual-info",
+                "Track details",
+                settings.visual_info,
+                true,
+                |settings, on| settings.visual_info = on,
+                cx,
+            ))
+            .child(switch(
+                "visual-info-pills",
+                "Quality as pills",
+                settings.visual_info_pills,
+                settings.visual_info,
+                |settings, on| settings.visual_info_pills = on,
+                cx,
+            ))
+            .child(switch(
+                "visual-backdrop",
+                "Cover backdrop",
+                settings.backdrop(),
+                true,
+                |settings, on| settings.visual_backdrop = Some(on),
+                cx,
+            ))
+            .child(switch(
+                "visual-colours",
+                "Flowing colours",
+                settings.visual_gradient,
+                has_flow(style),
+                |settings, on| settings.visual_gradient = on,
+                cx,
+            ))
+            .child(switch(
+                "visual-logo",
+                "sympHH mark",
+                settings.visual_logo,
+                true,
+                |settings, on| settings.visual_logo = on,
+                cx,
+            ));
+
+        v_flex()
+            .id("visual-options")
+            .occlude()
+            .flex_none()
+            .w(px(VISUAL_PANEL))
+            .mt(px(VISUAL_PANEL_MARGIN))
+            .mr(px(VISUAL_PANEL_MARGIN))
+            .rounded(px(24.))
+            .bg(p.surface_container)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .pl_6()
+                    .pr_3()
+                    .pt_3()
+                    .pb_1()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child("Options"))
+                    .child(icon_button("close-visual-options", IconName::Close, "Close options (Esc)").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.visual_options = false;
+                            this.show_visual_controls(cx);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                v_flex()
+                    .id("visual-options-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_6()
+                    .pt_2()
+                    .pb_6()
+                    .gap_6()
+                    .child(cover_group)
+                    .child(lyric_group)
+                    .child(show_group),
+            )
+            .into_any_element()
+    }
+
     /// The visualiser, covering the whole window: the drawing, with the track
     /// and the style picker along the bottom.
     fn visualizer_view(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        const STYLES: [(Visualizer, &str); 8] = [
-            (Visualizer::Ring, "Ring"),
-            (Visualizer::RingBands, "Spokes"),
-            (Visualizer::Bars, "Bars"),
-            (Visualizer::Line, "Line"),
-            (Visualizer::Fill, "Fill"),
-            (Visualizer::Wave, "Wave"),
-            (Visualizer::AsciiBars, "ASCII bars"),
-            (Visualizer::AsciiWave, "ASCII line"),
-        ];
         let style = self.settings.visualizer;
-        let labels: Vec<&'static str> = STYLES.iter().map(|(_, label)| *label).collect();
-        let picked = STYLES.iter().position(|(s, _)| *s == style).unwrap_or(0);
         let levels = if style == Visualizer::Wave {
             // Scale each layer to its height; near silence stays near flat
             // instead of being blown up.
@@ -4220,194 +4853,184 @@ impl Shell {
         let track = self.current();
         let fullscreen = window.is_fullscreen();
         // 1.0 while the controls show, fading to 0 over their last 400 ms.
+        // They stay for as long as the options or the style menu are open.
         let left = self.visual_controls_until.saturating_duration_since(std::time::Instant::now());
-        let controls = (left.as_secs_f32() / 0.4).min(1.);
+        let options = self.visual_options && !self.visual_locked;
+        let styles = self.visual_styles && !self.visual_locked;
+        let controls = if options || styles { 1. } else { (left.as_secs_f32() / 0.4).min(1.) };
         if controls > 0. && controls < 1. {
             window.request_animation_frame();
         }
 
-        // The drawing gets the window minus its padding and the strip below it.
+        // The options and the strip of controls take their room first, then the
+        // track details, then the lyrics; the drawing gets the rest.
         let viewport = window.viewport_size();
-        // What goes above and below the drawing, each with its own switch.
+        let layout = self.settings.visual_layout;
         let info = self.settings.visual_info.then(|| track.map(|t| self.visual_info(t, p))).flatten();
-        let lyric = if self.settings.visual_lyrics { self.visual_lyric(p) } else { None };
-        let bands = if info.is_some() { self.visual_info_height() } else { 0. } + if lyric.is_some() { self.visual_lyric_height() } else { 0. };
-        let (w, h) =
-            ((f32::from(viewport.width) - 96.).max(120.), (f32::from(viewport.height) - 96. - 88. - bands).max(120.));
-        let drawing = match style {
-            Visualizer::AsciiBars | Visualizer::AsciiWave => {
-                // Monospace cells sized to fit the grid. Bars are 48 bars of two
-                // characters with a gap (143 columns) by 24 rows; the wave is a
-                // 96 x 28 grid so its line reads as a curve.
-                let (columns, lines) = if style == Visualizer::AsciiBars { (143., 24) } else { (96., 28) };
-                let size = (w / columns / 0.6).min(h / lines as f32).clamp(6., 40.);
-                let rows = if style == Visualizer::AsciiBars {
-                    crate::visualizer::ascii_bars(&levels, lines)
-                } else {
-                    // The same smooth curve the Line style draws, in characters:
-                    // steady from frame to frame, unlike a raw waveform.
-                    let curve = crate::visualizer::curve(&levels, 2, false);
-                    let centred: Vec<f32> = curve.iter().map(|level| level * 2. - 1.).collect();
-                    crate::visualizer::ascii_wave(&centred, lines)
-                };
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .font_family(Theme::global(cx).mono_font_family.clone())
-                    .text_size(px(size))
-                    .line_height(px(size))
-                    .text_color(p.primary)
-                    .children(rows.into_iter().map(|row| div().whitespace_nowrap().child(row)))
-                    .into_any_element()
-            }
-            _ => {
-                let ring = matches!(style, Visualizer::Ring | Visualizer::RingBands);
-                // The cover and ring swell with the bass, and the ring turns slowly.
-                let bass = levels.iter().take(8).sum::<f32>() / 8.;
-                let radius = w.min(h) * 0.24 * (1. + 0.09 * bass);
-                let turn = self.visual_turn;
-                let ink = if self.settings.visual_gradient && has_flow(style) {
-                    Ink::Flow { colours: self.flow.shown().clone(), drift: self.visual_drift }
-                } else if style == Visualizer::Wave {
-                    Ink::Single(self.accent.shown().first().copied().unwrap_or(p.primary))
-                } else {
-                    Ink::Single(p.primary)
-                };
-                div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                paint_visualizer(style, &levels, bounds, radius, turn, &ink, p, window);
-                                if moving {
-                                    window.request_animation_frame();
-                                }
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .when(ring, |d| {
-                        // The album cover, round, in the middle of the ring.
-                        d.child(div().absolute().inset_0().flex().items_center().justify_center().children(
-                            track.map(|t| cover(t.cover.as_ref(), &t.album, px(radius * 2. - 20.), px(radius))),
-                        ))
-                    })
-                    .into_any_element()
-            }
+        let stage = f32::from(viewport.width) - if options { VISUAL_PANEL + VISUAL_PANEL_MARGIN } else { 0. };
+        let middle =
+            f32::from(viewport.height) - VISUAL_STRIP - if info.is_some() { self.visual_info_height() } else { 0. };
+        let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
+        // The room for lyrics, inside their margins.
+        let lyric_room = if beside {
+            ((stage * 0.44).clamp(280., 960.) - 48., middle - 64.)
+        } else {
+            (stage - 96., middle * 0.46)
         };
+        let fit = self.visual_lyric_fit(lyric_room);
+        let lyric_height = match fit {
+            Some(_) if beside => lyric_room.1,
+            Some(fit) => fit.height(layout.lines()).max(72.),
+            None => 0.,
+        };
+        let lyrics = fit.and_then(|fit| self.visual_lyrics(fit, (lyric_room.0, lyric_height), window, p));
+        let (taken_w, taken_h) = match &lyrics {
+            Some(_) if beside => (lyric_room.0 + 48., 0.),
+            Some(_) => (0., lyric_height + 16.),
+            None => (0., 0.),
+        };
+        let (w, h) = ((stage - taken_w - 96.).max(120.), (middle - taken_h - 64.).max(120.));
+        let drawing = Drawing {
+            style,
+            levels,
+            motion: self.visual_motion(style),
+            ink: self.visual_ink(style, p),
+            turn: self.visual_turn,
+            p,
+        };
+        let ring = is_ring(style);
+        // A ring fills a square, which can stand anywhere along the width.
+        let square = w.min(h);
+        let radius = square * drawing.cover_radius();
+        let frame = if ring {
+            div()
+                .absolute()
+                .size(px(square))
+                .top(px((h - square) / 2.))
+                .left(px((w - square) / 2. * (1. + self.visual_ring_at)))
+        } else {
+            div().relative().size_full()
+        };
+        let drawing = frame
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        drawing.paint(bounds, window);
+                        if moving {
+                            window.request_animation_frame();
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .when(ring, |d| {
+                // The album cover, round, in the middle of the ring.
+                let gap = if style == Visualizer::Halo { 0. } else { 20. };
+                d.child(div().absolute().inset_0().flex().items_center().justify_center().children(
+                    track.map(|t| cover(t.cover.as_ref(), &t.album, px(radius * 2. - gap), px(radius))),
+                ))
+            });
 
-        // The switches stand in the margin on the right, clear of the drawing.
-        // Like the strip below, the edge listens for the pointer all the time.
-        let switches = (controls > 0.).then(|| {
-            v_flex()
-                .gap_1()
-                .opacity(controls)
-                .child(
-                    icon_button("visual-colours", Lucide::Palette, "Flowing colours")
-                        .selected(self.settings.visual_gradient)
-                        .disabled(!has_flow(style))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.visual_gradient = !this.settings.visual_gradient;
-                            this.save_settings();
-                            cx.notify();
-                        })),
+        let drawing = div().relative().flex_none().w(px(w)).h(px(h)).child(drawing);
+        let drawing = div().flex_none().px_12().pt_12().pb_4().child(drawing);
+        let lyrics = lyrics.map(|lyrics| match layout.lyrics {
+            LyricPlace::Left => div().flex_none().w(px(taken_w)).pl_12().pt_12().pb_4().child(lyrics),
+            LyricPlace::Right => div().flex_none().w(px(taken_w)).pr_12().pt_12().pb_4().child(lyrics),
+            LyricPlace::Above => div().flex_none().w_full().px_12().pt_4().child(lyrics),
+            LyricPlace::Below => div().flex_none().w_full().px_12().pb_4().child(lyrics),
+        });
+        let body = div().flex().flex_1().min_h_0().overflow_hidden().map(|d| match layout.lyrics {
+            LyricPlace::Left => d.flex_row().children(lyrics).child(drawing),
+            LyricPlace::Right => d.flex_row().child(drawing).children(lyrics),
+            LyricPlace::Above => d.flex_col().children(lyrics).child(drawing),
+            LyricPlace::Below => d.flex_col().child(drawing).children(lyrics),
+        });
+        let panel = options.then(|| self.visual_options_panel(p, cx));
+
+        // The buttons at the right end of the strip.
+        let undo = self.visual_undo.is_some();
+        let buttons = h_flex()
+            .w(px(320.))
+            .gap_1()
+            .justify_end()
+            .child(
+                icon_button("visual-options-button", Lucide::SlidersHorizontal, "Options").selected(options).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.visual_options = !this.visual_options;
+                        // There isn't room for both in a small window.
+                        this.visual_styles = false;
+                        this.show_visual_controls(cx);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_button(
+                    "visual-reset",
+                    if undo { Lucide::Undo2 } else { Lucide::RotateCcw },
+                    if undo { "Undo the reset" } else { "Reset the cover and lyrics layout" },
                 )
-                .child(
-                    icon_button("visual-logo", Icon::empty().path("icons/symphh.svg"), "sympHH mark")
-                        .selected(self.settings.visual_logo)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.visual_logo = !this.settings.visual_logo;
-                            this.save_settings();
-                            cx.notify();
-                        })),
+                .disabled(!undo && self.settings.visual_layout_is_default())
+                .on_click(cx.listener(|this, _, _, cx| this.reset_visual_layout(cx))),
+            )
+            .child(icon_button("visual-lock", Lucide::LockOpen, "Lock: hide the controls until you unlock").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.visual_locked = true;
+                    this.visual_options = false;
+                    this.visual_styles = false;
+                    // Shows for a moment how to unlock it again.
+                    this.show_visual_controls(cx);
+                    cx.notify();
+                }),
+            ))
+            .child(
+                icon_button(
+                    "close-visualizer",
+                    IconName::Close,
+                    if fullscreen { "Close visualiser (Esc leaves fullscreen)" } else { "Close visualiser (Esc)" },
                 )
-                .child(
-                    icon_button("visual-info", IconName::Info, "Track details")
-                        .selected(self.settings.visual_info)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.visual_info = !this.settings.visual_info;
-                            this.save_settings();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    icon_button(
-                        "visual-info-style",
-                        IconName::ALargeSmall,
-                        if self.settings.visual_info_pills {
-                            "Show quality as a line of type"
-                        } else {
-                            "Show quality as pills"
-                        },
-                    )
-                    .disabled(!self.settings.visual_info)
+                .on_click(cx.listener(|this, _, _, cx| this.close_visualizer(cx))),
+            );
+        let name = STYLES.iter().find(|(s, _)| *s == style).map_or("", |(_, name)| name);
+        let picker = h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                icon_button("visual-style-before", IconName::ChevronLeft, "Previous style")
+                    .on_click(cx.listener(|this, _, _, cx| this.step_style(-1, cx))),
+            )
+            .child(
+                Button::new("visual-style-button")
+                    .outline()
+                    .rounded(ButtonRounded::Size(px(20.)))
+                    .icon(Icon::new(Lucide::LayoutGrid))
+                    .label(name)
+                    .min_w(px(148.))
+                    .selected(styles)
+                    .tooltip("All styles")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.visual_info_pills = !this.settings.visual_info_pills;
-                        this.save_settings();
+                        this.visual_styles = !this.visual_styles;
+                        this.visual_options = false;
+                        this.show_visual_controls(cx);
                         cx.notify();
                     })),
-                )
-                .child(
-                    icon_button("visual-lyrics", Lucide::MicVocal, "Current lyric line")
-                        .selected(self.settings.visual_lyrics)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.visual_lyrics = !this.settings.visual_lyrics;
-                            this.save_settings();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    icon_button("visual-reading", IconName::CaseSensitive, "Romanised reading")
-                        .selected(self.settings.romanize_lyrics)
-                        .disabled(!self.settings.visual_lyrics)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.romanize_lyrics = !this.settings.romanize_lyrics;
-                            this.save_settings();
-                            this.lyric_line = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    icon_button("visual-translation", Lucide::Languages, "English translation")
-                        .selected(self.settings.visual_translation)
-                        .disabled(!self.settings.visual_lyrics)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.visual_translation = !this.settings.visual_translation;
-                            this.save_settings();
-                            // Turning it on fetches English for this song if it isn't there yet.
-                            let needs = this.lyric_translations.is_empty()
-                                && this.translation != TranslationState::Working;
-                            if this.settings.visual_translation && needs {
-                                this.toggle_translation(false, cx);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    icon_button(
-                        "close-visualizer",
-                        IconName::Close,
-                        if fullscreen { "Close visualiser (Esc leaves fullscreen)" } else { "Close visualiser (Esc)" },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.close_visualizer(cx))),
-                )
+            )
+            .child(
+                icon_button("visual-style-after", IconName::ChevronRight, "Next style")
+                    .on_click(cx.listener(|this, _, _, cx| this.step_style(1, cx))),
+            );
+        let menu = styles.then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(VISUAL_STRIP))
+                .flex()
+                .justify_center()
+                .child(self.visual_style_menu(p, cx))
         });
-        let side = v_flex()
-            .id("visual-switches")
-            .absolute()
-            .top_0()
-            .right_0()
-            .bottom_0()
-            .w(px(96.))
-            .pr_2()
-            .items_end()
-            .justify_center()
-            .on_mouse_move(cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
-            .children(switches);
 
         v_flex()
             .id("visualizer")
@@ -4418,16 +5041,32 @@ impl Shell {
             .text_color(p.on_surface)
             // A click anywhere brings the controls back.
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
-            .children(info)
-            .child(div().flex_1().min_h_0().p_12().pb_4().child(drawing))
-            .children(lyric)
+            .child(self.visual_backdrop(viewport))
+            .child(
+                h_flex()
+                    .id("visual-stage")
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    // A click beside the style menu closes it.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if std::mem::take(&mut this.visual_styles) {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(v_flex().w(px(stage)).flex_none().h_full().children(info).child(body))
+                    .children(panel),
+            )
             .child(
                 // The strip's area always takes its space and listens for the
                 // pointer; the controls inside come and go.
                 div()
                     .id("visual-controls")
                     .flex_none()
-                    .h(px(88.))
+                    .h(px(VISUAL_STRIP))
                     .on_mouse_move(cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
                     .relative()
                     // The symphh mark keeps the corner while the controls are
@@ -4449,59 +5088,62 @@ impl Shell {
                                     .child("sympHH"),
                             )
                     }))
-                    .children((controls > 0.).then(|| {
-                h_flex()
-                    .flex_none()
-                    .h(px(88.))
-                    .px_8()
-                    .gap_6()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        h_flex().w(px(320.)).gap_3().items_center().children(track.map(|t| {
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .min_w_0()
-                                .child(cover(t.cover.as_ref(), &t.album, px(48.), px(10.)))
-                                .child(
-                                    v_flex()
+                    // Locked, there is only the way out, away from the lock button.
+                    .children((controls > 0. && self.visual_locked).then(|| {
+                        h_flex().size_full().items_center().justify_center().opacity(controls).child(
+                            Button::new("visual-unlock")
+                                .outline()
+                                .rounded(ButtonRounded::Size(px(20.)))
+                                .icon(Icon::new(Lucide::Lock))
+                                .label("Unlock controls")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.visual_locked = false;
+                                    this.show_visual_controls(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }))
+                    .children((controls > 0. && !self.visual_locked).then(|| {
+                        h_flex()
+                            .size_full()
+                            .px_8()
+                            .gap_6()
+                            .items_center()
+                            .justify_between()
+                            .opacity(controls)
+                            .child(h_flex().w(px(320.)).gap_3().items_center().children(
+                                track.map(|t| {
+                                    h_flex()
+                                        .gap_3()
+                                        .items_center()
                                         .min_w_0()
+                                        .child(cover(t.cover.as_ref(), &t.album, px(48.), px(10.)))
                                         .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .truncate()
-                                                .child(t.title.clone()),
+                                            v_flex()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .truncate()
+                                                        .child(t.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.on_surface_variant)
+                                                        .truncate()
+                                                        .child(t.artist.clone()),
+                                                ),
                                         )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.on_surface_variant)
-                                                .truncate()
-                                                .child(t.artist.clone()),
-                                        ),
-                                )
-                        })),
-                    )
-                    .child(segmented(
-                        "visual-style",
-                        &labels,
-                        picked,
-                        cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                            if let Some((style, _)) = picked.first().and_then(|&i| STYLES.get(i)) {
-                                this.settings.visualizer = *style;
-                                this.save_settings();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                    // As wide as the track on the left, so the styles stay in the middle.
-                    .child(div().w(px(320.)))
-                        .opacity(controls)
+                                }),
+                            ))
+                            .child(picker)
+                            // As wide as the track on the left, so the styles stay in the middle.
+                            .child(buttons)
                     })),
             )
-            .child(side)
+            .children(menu)
     }
 
     /// Settings > About: what this is, and thanks to everything it stands on.
@@ -4871,7 +5513,7 @@ impl Shell {
                     ))
                     .child(setting_row(
                         "Visualiser colours",
-                        "For Line, Ring and Spokes: colours that flow along them, or the theme's one colour.",
+                        "Colours from the cover that flow through the drawing, or the theme's one colour.",
                         segmented(
                             "visual-colours",
                             &["Gradient", "Single colour"],
@@ -6472,7 +7114,7 @@ impl Render for Shell {
             let seconds = now.duration_since(self.visual_frame).as_secs_f32();
             self.visual_frame = now;
             // The circular styles read as slow with the smoothing that suits bars.
-            self.analyzer.set_quick(matches!(self.settings.visualizer, Visualizer::Ring | Visualizer::RingBands));
+            self.analyzer.set_quick(is_ring(self.settings.visualizer));
             self.analyzer.step(&samples, rate, seconds);
             self.levels = self.analyzer.levels().to_vec();
             if self.settings.visualizer == Visualizer::Wave {
@@ -6504,6 +7146,30 @@ impl Render for Shell {
                 self.advance_flow(energy, p, cx);
             } else {
                 self.advance_flow(0., p, cx);
+            }
+            match self.settings.visualizer {
+                Visualizer::Halo => self.halo_trail.step(&self.levels, seconds),
+                Visualizer::Ridges => self.ridge_trail.step(&self.levels, seconds),
+                Visualizer::Led => self.peaks.step(&crate::visualizer::pairs(&self.levels), seconds),
+                Visualizer::Dots => self.beats.step(self.levels.iter().take(6).sum::<f32>() / 6., seconds),
+                _ => {}
+            }
+            self.renew_backdrop(window, cx);
+            // The ring and the lyric lines glide to their places.
+            let place = across(self.settings.visual_layout.ring);
+            self.visual_ring_at = crate::visualizer::glide(self.visual_ring_at, place, seconds, 9., 9.);
+            let sung = match &self.lyrics {
+                Lyrics::Ready(lines) if lines.iter().any(|line| line.at.is_some()) => {
+                    Some(current_lyric(lines, self.exact_position()).map_or(-1., |line| line as f32))
+                }
+                _ => None,
+            };
+            self.visual_lyric_at = sung.map(|line| match self.visual_lyric_at {
+                Some(at) => crate::visualizer::glide(at, line, seconds, 8., 3.5),
+                None => line,
+            });
+            if self.visual_ring_at != place || self.visual_lyric_at != sung {
+                window.request_animation_frame();
             }
             if !self.playing && self.levels.iter().chain(&self.wave).any(|l| l.abs() > 0.0005) {
                 window.request_animation_frame();
@@ -6575,7 +7241,10 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ToggleNowPlaying, window, cx| this.toggle_now_playing(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleVisualizer, window, cx| {
-                if this.visualizer_open {
+                if this.visual_locked {
+                    // Shows the way to unlock it.
+                    this.show_visual_controls(cx);
+                } else if this.visualizer_open {
                     this.close_visualizer(cx);
                 } else {
                     this.open_visualizer(window, cx);
@@ -6732,13 +7401,29 @@ const WAVE_LAYERS: [WaveLayer; 3] = [
     WaveLayer { span: 2048, back: 2048, blur: 128, lock: true, height: -0.4, pull: 10., stroke: 2., opacity: 0.35 },
 ];
 
-/// Whether a visualiser style can be drawn in flowing colours.
-fn has_flow(style: Visualizer) -> bool {
-    matches!(style, Visualizer::Line | Visualizer::Ring | Visualizer::RingBands)
+/// A place from left to right as a number, -1.0 to 1.0.
+fn across(place: Across) -> f32 {
+    match place {
+        Across::Left => -1.,
+        Across::Centre => 0.,
+        Across::Right => 1.,
+    }
 }
 
-/// What the Line, Ring and Spokes visualisers and the progress bar are drawn with.
-enum Ink {
+/// Whether a visualiser style is drawn around the cover.
+fn is_ring(style: Visualizer) -> bool {
+    matches!(style, Visualizer::Ring | Visualizer::RingBands | Visualizer::Halo)
+}
+
+/// Whether a visualiser style can be drawn in flowing colours.
+fn has_flow(style: Visualizer) -> bool {
+    use Visualizer::*;
+    matches!(style, Line | Ring | RingBands | Halo | Ridges | Dots | Led)
+}
+
+/// What the visualisers and the progress bar are drawn with.
+#[derive(Clone)]
+pub enum Ink {
     Single(Hsla),
     /// Colours that run along the shape and join up at its ends.
     Flow { colours: Rc<[Hsla]>, drift: f32 },
@@ -6746,10 +7431,19 @@ enum Ink {
 
 impl Ink {
     /// The colour `along` (0..=1) the shape.
-    fn at(&self, along: f32) -> Hsla {
+    pub fn at(&self, along: f32) -> Hsla {
         match self {
             Ink::Single(colour) => *colour,
             Ink::Flow { colours, drift } => material::colour_along(colours, along - drift),
+        }
+    }
+
+    /// The colour of a layer `back` (0..=1) from the front, or up from the
+    /// bottom. One colour gets fainter instead.
+    pub fn layer(&self, back: f32) -> Hsla {
+        match self {
+            Ink::Single(colour) => colour.opacity(1. - 0.6 * back),
+            Ink::Flow { .. } => self.at(back),
         }
     }
 
@@ -6893,7 +7587,47 @@ fn paint_visualizer(
                 }
             }
         }
+        // Each has its own painter.
+        Visualizer::Halo | Visualizer::Ridges | Visualizer::Dots | Visualizer::Led => {}
         Visualizer::AsciiBars | Visualizer::AsciiWave => {}
+    }
+}
+
+/// Everything there is to know to draw a visualiser style.
+#[derive(Clone)]
+struct Drawing {
+    style: Visualizer,
+    levels: Vec<f32>,
+    motion: Motion,
+    ink: Ink,
+    /// How far the ring has turned.
+    turn: f32,
+    p: Palette,
+}
+
+impl Drawing {
+    /// Size of the cover in the middle of a ring style, as a share of the
+    /// drawing's shorter side. It swells with the bass.
+    fn cover_radius(&self) -> f32 {
+        let bass = self.levels.iter().take(8).sum::<f32>() / 8.;
+        if self.style == Visualizer::Halo { 0.29 * (1. + 0.12 * bass) } else { 0.3 * (1. + 0.08 * bass) }
+    }
+
+    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let Self { style, levels, motion, ink, turn, p } = self;
+        let radius = f32::from(bounds.size.width.min(bounds.size.height)) * self.cover_radius();
+        match motion {
+            Motion::Halo(past) => drawing::paint_halo(past, bounds, radius, ink, *p, window),
+            Motion::Ridges { past, part, number } => {
+                drawing::paint_ridges(levels, (past, *part, *number), bounds, ink, *p, window)
+            }
+            Motion::Beats(ages) => drawing::paint_dots(levels, ages, bounds, ink, *p, window),
+            Motion::Peaks(peaks) => drawing::paint_led(levels, peaks, bounds, ink, *p, window),
+            Motion::None if matches!(style, Visualizer::AsciiBars | Visualizer::AsciiWave) => {
+                drawing::paint_ascii(*style, levels, bounds, p.primary, window)
+            }
+            Motion::None => paint_visualizer(*style, levels, bounds, radius, *turn, ink, *p, window),
+        }
     }
 }
 
@@ -6981,6 +7715,29 @@ fn segmented(
             labels.iter().enumerate().map(|(i, label)| Button::new(*label).label(*label).selected(i == selected)),
         )
         .on_click(on_pick)
+}
+
+/// Segmented buttons that pick one of `options`, each a value and its name.
+fn choices<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    options: &[(T, &'static str)],
+    selected: T,
+    usable: bool,
+    on_pick: impl Fn(&T, &mut Window, &mut App) + 'static,
+) -> ButtonGroup {
+    let values: Vec<T> = options.iter().map(|(value, _)| *value).collect();
+    ButtonGroup::new(id)
+        .outline()
+        .disabled(!usable)
+        // Of equal width where the group is given more room than it needs.
+        .children(options.iter().map(|(value, label)| {
+            Button::new(*label).label(*label).flex_1().selected(*value == selected)
+        }))
+        .on_click(move |picked: &Vec<usize>, window, cx| {
+            if let Some(value) = picked.first().and_then(|&n| values.get(n)) {
+                on_pick(value, window, cx);
+            }
+        })
 }
 
 /// M3 filter chip.

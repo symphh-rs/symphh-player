@@ -67,13 +67,67 @@ pub enum Visualizer {
     Ring,
     /// Separate spokes around the cover.
     RingBands,
+    /// Shapes in the cover's colours bursting out from behind it.
+    Halo,
     Bars,
     Line,
     Fill,
     /// The sound's own waveform, vibrating around a centre line.
     Wave,
+    /// Lines behind lines, the sound moving away into the distance.
+    Ridges,
+    /// A field of dots that swell with the sound.
+    Dots,
+    /// The lights of a hi-fi's level meter.
+    Led,
     AsciiBars,
     AsciiWave,
+}
+
+/// A place from left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Across {
+    Left,
+    Centre,
+    Right,
+}
+
+/// Where the visualiser page shows the lyrics, seen from the drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricPlace {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+/// How the visualiser page is arranged.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisualLayout {
+    /// The ring styles, with the cover in their middle.
+    pub ring: Across,
+    /// The small cover the other styles have along the top.
+    pub cover: Across,
+    pub lyrics: LyricPlace,
+    /// How many lines of lyrics to show. Read it with `lines`.
+    pub lyric_lines: u8,
+}
+
+impl Default for VisualLayout {
+    fn default() -> Self {
+        Self { ring: Across::Centre, cover: Across::Right, lyrics: LyricPlace::Below, lyric_lines: 1 }
+    }
+}
+
+impl VisualLayout {
+    /// How many lines of lyrics to show: 1, 3, 5 or 7, so that the one being
+    /// sung has as many before it as after it.
+    pub fn lines(&self) -> usize {
+        (usize::from(self.lyric_lines).clamp(1, 7) - 1) / 2 * 2 + 1
+    }
 }
 
 /// How strongly the palette colours the app (Material's scheme variants).
@@ -217,9 +271,13 @@ pub struct Settings {
     pub visual_lyrics: bool,
     /// In the visualiser: show the English translation under the lyric line.
     pub visual_translation: bool,
-    /// Draw the Line, Ring and Spokes visualisers in colours that flow along
-    /// them. Off: in the theme's one colour.
+    /// Draw the visualisers that can in colours that flow along them. Off: in
+    /// the theme's one colour.
     pub visual_gradient: bool,
+    /// Behind the visualiser: the cover, blurred. Read it with `backdrop`.
+    pub visual_backdrop: Option<bool>,
+    /// Where the cover and the lyrics stand in the visualiser.
+    pub visual_layout: VisualLayout,
     pub lyrics_size: LyricsSize,
     /// Show a Latin-script reading under Chinese, Japanese and Korean lyrics.
     pub romanize_lyrics: bool,
@@ -255,6 +313,8 @@ impl Default for Settings {
             visual_lyrics: true,
             visual_translation: false,
             visual_gradient: true,
+            visual_backdrop: None,
+            visual_layout: VisualLayout::default(),
             lyrics_size: LyricsSize::Medium,
             romanize_lyrics: true,
             furigana: true,
@@ -263,6 +323,25 @@ impl Default for Settings {
             animate_progress: true,
             albums_grid: true,
         }
+    }
+}
+
+impl Settings {
+    /// Put the visualiser's cover and lyrics back where they start out. The
+    /// style and what else is shown stay as they are.
+    pub fn reset_visual_layout(&mut self) {
+        self.visual_layout = VisualLayout::default();
+        self.visual_lyrics = true;
+    }
+
+    /// Whether the visualiser has the blurred cover behind it. Until that is
+    /// chosen, it does, but not in the true-black theme, which is for black.
+    pub fn backdrop(&self) -> bool {
+        self.visual_backdrop.unwrap_or(self.theme != ThemeChoice::Black)
+    }
+
+    pub fn visual_layout_is_default(&self) -> bool {
+        self.visual_layout == VisualLayout::default() && self.visual_lyrics
     }
 }
 
@@ -439,6 +518,65 @@ mod tests {
         assert_eq!(unset.visualizer, Visualizer::Ring);
         let chosen: Settings = serde_json::from_str(r#"{"visualizer":"bars"}"#).unwrap();
         assert_eq!(chosen.visualizer, Visualizer::Bars);
+    }
+
+    #[test]
+    fn the_visualiser_page_starts_in_the_layout_it_always_had() {
+        let before: Settings = serde_json::from_str(r#"{"visualizer":"line","visual_lyrics":true}"#).unwrap();
+        assert_eq!(before.visual_layout, VisualLayout::default(), "settings saved before there was a choice");
+        let layout = VisualLayout::default();
+        assert_eq!((layout.ring, layout.cover), (Across::Centre, Across::Right));
+        assert_eq!((layout.lyrics, layout.lines()), (LyricPlace::Below, 1));
+    }
+
+    #[test]
+    fn the_visualiser_layout_is_remembered() {
+        let layout =
+            VisualLayout { ring: Across::Left, cover: Across::Centre, lyrics: LyricPlace::Right, lyric_lines: 5 };
+        let saved = Settings { visual_layout: layout, ..Settings::default() };
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(read, saved);
+    }
+
+    #[test]
+    fn the_backdrop_leaves_a_black_theme_black() {
+        let with = |theme, visual_backdrop| Settings { theme, visual_backdrop, ..Settings::default() }.backdrop();
+        assert!(with(ThemeChoice::Dark, None) && with(ThemeChoice::System, None));
+        assert!(!with(ThemeChoice::Black, None));
+        assert!(with(ThemeChoice::Black, Some(true)), "unless it is asked for");
+        assert!(!with(ThemeChoice::Dark, Some(false)));
+    }
+
+    #[test]
+    fn lyric_lines_always_have_a_middle_one() {
+        let lines = |lyric_lines| VisualLayout { lyric_lines, ..VisualLayout::default() }.lines();
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7, 200].map(lines), [1, 1, 1, 3, 3, 5, 5, 7, 7]);
+    }
+
+    #[test]
+    fn resetting_the_visualiser_layout_leaves_the_rest_alone() {
+        let mut settings = Settings {
+            visualizer: Visualizer::Line,
+            visual_gradient: false,
+            visual_logo: false,
+            visual_translation: true,
+            visual_lyrics: false,
+            visual_layout: VisualLayout { ring: Across::Left, lyric_lines: 7, ..VisualLayout::default() },
+            ..Settings::default()
+        };
+        assert!(!settings.visual_layout_is_default());
+        settings.reset_visual_layout();
+        assert!(settings.visual_layout_is_default());
+        assert_eq!(
+            settings,
+            Settings {
+                visualizer: Visualizer::Line,
+                visual_gradient: false,
+                visual_logo: false,
+                visual_translation: true,
+                ..Settings::default()
+            },
+        );
     }
 
     #[test]
