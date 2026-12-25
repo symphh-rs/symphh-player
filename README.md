@@ -33,10 +33,10 @@ is untested and there is no macOS build yet.
 - **Playback options:** a ten-band equaliser with presets, volume levelling
   from ReplayGain, crossfade, gapless playback, speed, balance, mono, a sleep
   timer and stop-after-track.
-- **Tracks, liked songs and playlists.** Likes and playlists are kept on your
-  computer; they are not synced to a server. Playlists kept on a Navidrome or
-  other Subsonic server, smart playlists included, are listed as the server has
-  them; they can be played but not changed.
+- **Tracks, liked songs and playlists.** Likes and the playlists you make in
+  sympHH are kept on your computer; they are not synced to a server. Playlists
+  kept on a Navidrome or other Subsonic server, smart playlists included, are
+  listed as the server has them; they can be played but not changed.
 - **Now-playing page** with the queue, lyrics, or the player alone.
 - **Lyrics** from files beside local tracks (`.lrc`, `.txt`), embedded tags,
   or your server. Timed lyrics follow the song, and clicking a line seeks to it.

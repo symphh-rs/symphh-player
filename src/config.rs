@@ -37,13 +37,15 @@ impl SourceConfig {
         }
     }
 
-    /// A server's address without the scheme or path, to name it briefly.
+    /// A server's address without the scheme, path or any sign-in typed into
+    /// it, to name it briefly.
     pub fn host(&self) -> Option<String> {
         match &self.kind {
             SourceKind::Local { .. } => None,
             SourceKind::Subsonic { url, .. } | SourceKind::Jellyfin { url, .. } => {
                 let address = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-                address.split('/').next().map(str::to_string)
+                let host = address.split('/').next()?;
+                Some(host.rsplit_once('@').map_or(host, |(_, rest)| rest).to_string())
             }
         }
     }
@@ -644,6 +646,11 @@ mod tests {
         };
         assert_eq!(server("https://music.example.org").host().as_deref(), Some("music.example.org"));
         assert_eq!(server("http://192.168.1.5:4533/navidrome").host().as_deref(), Some("192.168.1.5:4533"));
+        assert_eq!(
+            server("https://me:secret@music.example.org:4533/x").host().as_deref(),
+            Some("music.example.org:4533"),
+            "a sign-in in the address is not shown"
+        );
         let folder = SourceConfig { id: "f".into(), kind: SourceKind::Local { path: "/music".into() }, enabled: true };
         assert_eq!(folder.host(), None);
     }
