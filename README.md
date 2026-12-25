@@ -13,9 +13,30 @@ Written in Rust with [GPUI](https://github.com/zed-industries/gpui) and
 
 ![Timed Japanese lyrics with furigana above, a romanised reading below and an English translation](docs/lyrics.png)
 
-![The Ring visualiser around the album cover](docs/ring.png)
+The visualiser comes in twelve styles:
 
-![The Line visualiser](docs/line.png)
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/visualisers/ring.jpg" alt="The Ring visualiser: a closed curve around the album cover"><br>Ring</td>
+    <td align="center" width="33%"><img src="docs/visualisers/spokes.jpg" alt="The Spokes visualiser: separate spokes around the album cover"><br>Spokes</td>
+    <td align="center" width="33%"><img src="docs/visualisers/halo.jpg" alt="The Halo visualiser: shapes in the cover's colours bursting out from behind it"><br>Halo</td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="docs/visualisers/bars.jpg" alt="The Bars visualiser"><br>Bars</td>
+    <td align="center" width="33%"><img src="docs/visualisers/line.jpg" alt="The Line visualiser"><br>Line</td>
+    <td align="center" width="33%"><img src="docs/visualisers/fill.jpg" alt="The Fill visualiser"><br>Fill</td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="docs/visualisers/wave.jpg" alt="The Wave visualiser: the sound's own waveform around a centre line"><br>Wave</td>
+    <td align="center" width="33%"><img src="docs/visualisers/ridges.jpg" alt="The Ridges visualiser: lines behind lines, moving into the distance"><br>Ridges</td>
+    <td align="center" width="33%"><img src="docs/visualisers/dots.jpg" alt="The Dots visualiser: a field of dots that swell with the sound"><br>Dots</td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="docs/visualisers/led.jpg" alt="The LED visualiser: the lights of a hi-fi's level meter"><br>LED</td>
+    <td align="center" width="33%"><img src="docs/visualisers/ascii-bars.jpg" alt="The ASCII bars visualiser"><br>ASCII bars</td>
+    <td align="center" width="33%"><img src="docs/visualisers/ascii-line.jpg" alt="The ASCII line visualiser"><br>ASCII line</td>
+  </tr>
+</table>
 
 Music and cover art in the screenshots are provided by
 [NoCopyrightSounds](https://ncs.io). The lyrics screenshot uses a made-up
@@ -43,7 +64,7 @@ is untested and there is no macOS build yet.
   Chinese, Japanese and Korean lines can show a Latin-script reading, and
   Japanese kanji can carry furigana. For lyrics in other languages, a
   Translate button adds English under each line.
-- **Visualiser** in seven styles, fullscreen.
+- **Visualiser** in twelve styles, fullscreen.
 - **Colour** taken from the playing album's cover, or from a palette, with
   light, dark and true-black themes.
 - **Desktop integration** on Linux through MPRIS: media keys, shell widgets
@@ -59,6 +80,9 @@ Download the installer for your system from the
 - **Linux** (x86_64): unpack the `.tar.gz` and run `./install.sh`. It
   installs for your user only, into `~/.local`, and adds sympHH to the
   applications menu. `./install.sh --uninstall` removes it.
+- **Arch Linux**: install
+  [symphh-bin](https://aur.archlinux.org/packages/symphh-bin) from the AUR, for
+  example with `yay -S symphh-bin`. It is updated through the AUR.
 - **Windows** (x86_64): run the `-setup.exe`. It installs for your user only
   and needs no administrator rights.
 - **macOS** (Apple silicon): open the `.dmg` and drag sympHH to Applications.
