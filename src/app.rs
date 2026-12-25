@@ -527,18 +527,49 @@ struct ServerPlaylists {
     songs: HashMap<String, Vec<TrackKey>>,
 }
 
+impl ServerPlaylists {
+    /// The server said which playlists it keeps, or could not be asked. Then
+    /// what it said before stands.
+    fn list_answered(&mut self, answer: anyhow::Result<Vec<PlaylistInfo>>) {
+        match answer {
+            Ok(lists) => {
+                self.songs.retain(|id, _| lists.iter().any(|list| list.id == *id));
+                self.lists = lists;
+                self.error = None;
+            }
+            Err(err) => self.error = Some(format!("{err:#}")),
+        }
+    }
+
+    /// Keep the playlist that was asked for as `id`, and its songs.
+    fn store(&mut self, info: PlaylistInfo, id: String, tracks: &[Track]) {
+        self.songs.insert(id, tracks.iter().map(Track::key).collect());
+        match self.lists.iter_mut().find(|list| list.id == info.id) {
+            Some(list) => *list = info,
+            None => self.lists.push(info),
+        }
+    }
+
+    /// The server no longer has this playlist.
+    fn forget(&mut self, id: &str) {
+        self.lists.retain(|list| list.id != id);
+        self.songs.remove(id);
+    }
+}
+
 pub struct Shell {
     view: View,
     /// Where to return to when the now-playing page is closed.
     before_player: View,
     sources: Vec<SourceConfig>,
     status: HashMap<String, Status>,
-    /// Tracks per source id, as last synced.
+    /// Tracks per source id, as last synced, and the songs a server playlist
+    /// has brought in since.
     synced: HashMap<String, Vec<Track>>,
     /// The playlists kept by servers, per source id.
     server_playlists: HashMap<String, ServerPlaylists>,
-    /// What is being asked for: a source id for its list of playlists, or
-    /// "{source id}\n{playlist id}" for the songs of one.
+    /// What is being asked for: a source id for its list of playlists, or a
+    /// `playlist_request` for the songs of one.
     fetching: HashSet<String>,
     library: Library,
     /// Search results (track indices) for the current query.
@@ -1257,15 +1288,7 @@ impl Shell {
                 if !this.is_enabled(&source.id) {
                     return;
                 }
-                let kept = this.server_playlists.entry(source.id).or_default();
-                match result {
-                    Ok(lists) => {
-                        kept.songs.retain(|id, _| lists.iter().any(|list| list.id == *id));
-                        kept.lists = lists;
-                        kept.error = None;
-                    }
-                    Err(err) => kept.error = Some(format!("{err:#}")),
-                }
+                this.server_playlists.entry(source.id).or_default().list_answered(result);
             })
             .ok();
         })
@@ -1278,7 +1301,7 @@ impl Shell {
             return;
         }
         let Some(source) = self.source(source_id).cloned() else { return };
-        let fetching = format!("{source_id}\n{playlist}");
+        let fetching = playlist_request(source_id, playlist);
         if !self.fetching.insert(fetching.clone()) {
             return;
         }
@@ -1299,12 +1322,7 @@ impl Shell {
                 }
                 match result {
                     Ok(Some((info, tracks))) => {
-                        let kept = this.server_playlists.entry(source.id.clone()).or_default();
-                        kept.songs.insert(id, tracks.iter().map(Track::key).collect());
-                        match kept.lists.iter_mut().find(|list| list.id == info.id) {
-                            Some(list) => *list = info,
-                            None => kept.lists.push(info),
-                        }
+                        this.server_playlists.entry(source.id.clone()).or_default().store(info, id, &tracks);
                         // Rows and menus work by library position, so songs the
                         // library has not seen join it. Before the first sync
                         // they wait: an entry in `synced` means it is done.
@@ -1319,8 +1337,7 @@ impl Shell {
                     }
                     Ok(None) => {
                         if let Some(kept) = this.server_playlists.get_mut(&source.id) {
-                            kept.lists.retain(|list| list.id != id);
-                            kept.songs.remove(&id);
+                            kept.forget(&id);
                         }
                     }
                     Err(err) => this.notice = Some(format!("Could not load the playlist: {err:#}")),
@@ -1387,7 +1404,8 @@ impl Shell {
         }
     }
 
-    /// Rebuild the merged library from what each enabled source last synced.
+    /// Rebuild the merged library from what each enabled source last synced,
+    /// and the songs a server playlist has brought in since.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let tracks = self
             .enabled_sources()
@@ -1501,7 +1519,7 @@ impl Shell {
     /// `None` until they have been fetched.
     fn server_playlist_tracks(&self, source: &str, id: &str) -> Option<Vec<usize>> {
         let songs = self.server_playlists.get(source)?.songs.get(id)?;
-        Some(songs.iter().filter_map(|k| self.library.by_key.get(k).copied()).collect())
+        Some(held_tracks(&self.library, songs))
     }
 
     /// Create a playlist from the name field. Returns its id.
@@ -6455,7 +6473,7 @@ impl Shell {
     fn server_playlist_page(&self, source: &str, id: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let kept = self.server_playlists.get(source);
         let info = kept.and_then(|kept| kept.lists.iter().find(|list| list.id == id));
-        let loading = self.fetching.contains(&format!("{source}\n{id}"));
+        let loading = self.fetching.contains(&playlist_request(source, id));
         if info.is_none() && !loading {
             return empty_state(Lucide::ListMusic, "Playlist not found", "It is no longer on the server.", p)
                 .into_any_element();
@@ -7636,6 +7654,11 @@ fn track_count(shown: usize, hidden: usize) -> String {
     if hidden > 0 { format!("{count} · {hidden} not available right now") } else { count }
 }
 
+/// What `Shell::fetching` holds while a server playlist's songs are asked for.
+fn playlist_request(source: &str, playlist: &str) -> String {
+    format!("{source}\n{playlist}")
+}
+
 /// The line under a server playlist's name. An empty `host` is left out.
 fn server_playlist_detail(smart: bool, shown: usize, hidden: usize, host: &str) -> String {
     let kind = if smart { "Smart playlist · " } else { "" };
@@ -8186,7 +8209,8 @@ fn cover(path: Option<&PathBuf>, seed: &str, size: Pixels, radius: Pixels) -> An
     }
 }
 
-/// M3 assist chip, used to show which source a track comes from.
+/// M3 assist chip, used to show which source a track comes from and to mark
+/// a playlist as "Smart".
 fn chip(label: &'static str, p: Palette) -> impl IntoElement {
     div()
         .flex_none()
@@ -8319,8 +8343,8 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Duration, HashMap, Library, Locator, QUIET_ENERGY, Thinned, Track, TrackKey, album_tracks, artist_tracks, colour_pieces,
-        drifted, held_tracks, mixed, seek_redraw, server_playlist_detail, thin_out, unknown_tracks,
+        Duration, HashMap, Library, Locator, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, Thinned, Track, TrackKey, album_tracks,
+        artist_tracks, colour_pieces, drifted, held_tracks, mixed, seek_redraw, server_playlist_detail, thin_out, unknown_tracks,
     };
 
     #[test]
@@ -8450,6 +8474,59 @@ mod tests {
         let new: Vec<String> = unknown_tracks(&known, &entries).into_iter().map(|t| t.title).collect();
         assert_eq!(new, ["2", "3"]);
         assert!(unknown_tracks(&known, &[song("1")]).is_empty());
+    }
+
+    #[test]
+    fn a_playlists_new_songs_are_found_once_added_and_a_repeat_stays() {
+        let entries = [song("1"), song("2"), song("2"), song("3")];
+        let keys: Vec<TrackKey> = entries.iter().map(Track::key).collect();
+        let mut tracks = vec![song("1")];
+        let before = Library::build(tracks.clone());
+        assert_eq!(held_tracks(&before, &keys).len(), 1);
+        tracks.extend(unknown_tracks(&before.by_key, &entries));
+        let after = Library::build(tracks);
+        assert_eq!(after.tracks.len(), 3);
+        let titles: Vec<&str> =
+            held_tracks(&after, &keys).into_iter().map(|i| after.tracks[i].title.as_str()).collect();
+        assert_eq!(titles, ["1", "2", "2", "3"]);
+    }
+
+    fn listed(id: &str, name: &str) -> PlaylistInfo {
+        PlaylistInfo { id: id.into(), name: name.into(), songs: 2, smart: false }
+    }
+
+    #[test]
+    fn a_servers_list_is_replaced_only_by_a_good_answer() {
+        let mut kept = ServerPlaylists::default();
+        kept.list_answered(Ok(vec![listed("p1", "Mix"), listed("p2", "Road trip")]));
+        kept.store(listed("p1", "Mix"), "p1".into(), &[song("1")]);
+        kept.store(listed("p2", "Road trip"), "p2".into(), &[song("2")]);
+
+        kept.list_answered(Err(anyhow::anyhow!("no answer")));
+        assert_eq!(kept.lists, [listed("p1", "Mix"), listed("p2", "Road trip")]);
+        assert_eq!(kept.error.as_deref(), Some("no answer"));
+        assert_eq!(kept.songs.len(), 2);
+
+        kept.list_answered(Ok(vec![listed("p2", "Long road trip"), listed("p3", "New")]));
+        assert_eq!(kept.lists, [listed("p2", "Long road trip"), listed("p3", "New")]);
+        assert_eq!(kept.error, None);
+        assert_eq!(kept.songs, HashMap::from([("p2".to_string(), vec![song("2").key()])]), "p1 is no longer listed");
+    }
+
+    #[test]
+    fn a_fetched_playlist_is_kept_until_the_server_drops_it() {
+        let mut kept = ServerPlaylists::default();
+        kept.list_answered(Ok(vec![listed("p1", "Mix"), listed("p2", "Road trip")]));
+        kept.store(listed("p1", "New mix"), "p1".into(), &[song("2"), song("1"), song("2")]);
+        assert_eq!(kept.lists, [listed("p1", "New mix"), listed("p2", "Road trip")], "its row, in its place");
+        assert_eq!(kept.songs["p1"], [song("2").key(), song("1").key(), song("2").key()]);
+        kept.store(listed("p3", "Unlisted"), "p3".into(), &[]);
+        assert_eq!(kept.lists.last(), Some(&listed("p3", "Unlisted")));
+        assert!(kept.songs["p3"].is_empty());
+
+        kept.forget("p1");
+        assert_eq!(kept.lists, [listed("p2", "Road trip"), listed("p3", "Unlisted")]);
+        assert!(!kept.songs.contains_key("p1") && kept.songs.contains_key("p3"));
     }
 
     #[test]
