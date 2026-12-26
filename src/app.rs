@@ -4233,7 +4233,7 @@ impl Shell {
                     // version, or not really English): offer a machine translation instead.
                     let found_by_name = self.translation == TranslationState::DoneFromLyrics;
                     h_flex()
-                        .flex_none()
+                        .flex_wrap()
                         .gap_2()
                         .children(found_by_name.then(|| {
                             Button::new("machine-translate")
@@ -4279,7 +4279,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.look_again(cx)))
                 });
                 let actions = (swap.is_some() || translate.is_some() || again.is_some()).then(|| {
-                    h_flex().flex_none().gap_2().children(swap).children(translate).children(again).into_any_element()
+                    h_flex().flex_wrap().gap_2().children(swap).children(translate).children(again).into_any_element()
                 });
                 Some(panel_frame("Lyrics", detail.to_string(), actions, p).child(body))
             }
@@ -8072,20 +8072,23 @@ fn logo(size: Pixels, p: Palette) -> Div {
 }
 
 /// The frame of the panel beside the player: a title and a detail line,
-/// with an optional control to their right, then content.
+/// with an optional control to their right, then content. A control too wide
+/// to fit beside the title goes under it.
 fn panel_frame(title: &'static str, detail: String, action: Option<AnyElement>, p: Palette) -> Div {
     v_flex().flex_1().min_w_0().h_full().pb_3().pr_1().child(
         h_flex()
             .flex_none()
+            .flex_wrap()
             .px_8()
             .pb_4()
-            .gap_4()
+            .gap_x_4()
+            .gap_y_2()
             .items_center()
             .justify_between()
             .child(
                 v_flex()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(200.))
                     .gap_1()
                     .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
                     .child(div().text_sm().text_color(p.on_surface_variant).truncate().child(detail)),
