@@ -134,7 +134,7 @@ impl Shell {
                 .hover(|name| name.underline())
                 .on_click(cx.listener(move |this, _, window, cx| this.go(page.clone(), window, cx)))
         });
-        scroll_page("album", &self.page_scroll)
+        scroll_page("album", &self.page_scroll).above(self.foot())
             .child(back_button(self.back_label(), cx.listener(|this, _, window, cx| this.step_back(window, cx))))
             .child(
                 h_flex()

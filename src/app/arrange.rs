@@ -75,7 +75,7 @@ impl Render for Dragged {
 
 /// How far a list from `top` to `bottom` scrolls with a frame while something
 /// is held at `y` over it. Below zero it goes up.
-fn edge_speed(y: f32, top: f32, bottom: f32) -> f32 {
+pub(super) fn edge_speed(y: f32, top: f32, bottom: f32) -> f32 {
     let speed = |inside: f32| ((EDGE - inside) / EDGE).clamp(0., 1.) * FASTEST;
     speed(bottom - y) - speed(y - top)
 }

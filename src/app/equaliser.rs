@@ -582,7 +582,7 @@ impl Shell {
         let (bands, chosen) = (&effects.bands, self.chosen_band());
         // About as high for its width as the ear likes a curve, but no higher
         // than leaves the pre-amp in view.
-        let high = px(((self.home_room - 40. - PANEL - 24.) * 0.38).clamp(220., 360.));
+        let high = px(((self.page_room - 40. - PANEL - 24.) * 0.38).clamp(220., 360.));
         let on = cx.listener(|this, touch: &Touch, window, cx| match *touch {
             Touch::Picked(n) => this.choose_band(n, window, cx),
             Touch::Moved(n, band) => this.set_band(n, band, false, cx),

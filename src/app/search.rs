@@ -201,8 +201,8 @@ impl Shell {
     }
 
     /// The search box of the title bar.
-    pub(super) fn library_search(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        search_box(&self.search, px(440.), p)
+    pub(super) fn library_search(&self, wide: Pixels, p: Palette, cx: &mut Context<Self>) -> Div {
+        search_box(&self.search, wide, p)
             .occlude()
             .capture_action(cx.listener(|this, _: &input::MoveDown, window, cx| {
                 if !this.results.found.tracks.is_empty() {
@@ -264,7 +264,7 @@ impl Shell {
             .track_focus(keys)
             .on_key_down(cx.listener(Self::result_key))
             .child(page_header(headline("Search"), said(found), p))
-            .child(list_frame(rows.size_full().pl_5().pr_6(), -f32::from(scrolled), Scrollbar::vertical(list), p))
+            .child(list_frame(rows.size_full().pl_5().pr_6().pb(self.foot()), -f32::from(scrolled), Scrollbar::vertical(list), p))
             .into_any_element()
     }
 
