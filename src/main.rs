@@ -14,6 +14,7 @@ mod media;
 mod now_playing;
 mod outputs;
 mod own;
+mod painter;
 mod scroll;
 mod settings_search;
 mod update;

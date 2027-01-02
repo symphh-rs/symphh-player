@@ -2,6 +2,7 @@
 //! from numbers that `visualizer` works out.
 
 use gpui_kit::*;
+use symphh_engine::shapes::{self, Moment};
 
 use crate::app::Ink;
 use crate::config::Visualizer;
@@ -28,6 +29,8 @@ pub enum Motion {
     Beats(Vec<f32>),
     /// The recent high of each column.
     Peaks(Vec<f32>),
+    /// What the styles go by that the engine's `shapes` works out.
+    Shapes(Moment),
 }
 
 impl Motion {
@@ -41,6 +44,7 @@ impl Motion {
             Visualizer::Led => {
                 Motion::Peaks(crate::visualizer::pairs(&sample_levels(0.)).iter().map(|l| (l + 0.12).min(1.)).collect())
             }
+            _ if shapes::drawn(style).is_some() => Motion::Shapes(Moment::sample(&sample_levels(0.))),
             _ => Motion::None,
         }
     }
