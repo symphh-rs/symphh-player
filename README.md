@@ -94,7 +94,8 @@ is untested and there is no macOS build yet.
   groups and starts one with your queue. Everyone in a group can play, pause,
   skip, seek, add, move and remove songs. Your own queue is kept, and comes
   back when you leave. Jellyfin calls this SyncPlay, so its web player can be
-  in a group too.
+  in a group too. While a group watches a film, sympHH says so and leaves the
+  film alone; it only plays music.
 - **Smaller copies from your server.** In Settings, under Library, Streaming
   format has a Navidrome, other Subsonic or Jellyfin server send each song as
   Opus, AAC or MP3 in place of the song's own file, at a bitrate you choose

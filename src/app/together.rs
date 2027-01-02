@@ -7,8 +7,10 @@
 
 use std::time::Instant;
 
-use symphh_engine::sources::groups::{Groups, Line};
-use symphh_engine::together::{Group, Here, Notice, Offer, Sound, State, Step, Together, Way, fit, names, no_room, strange};
+use symphh_engine::sources::groups::{Found, Groups, Line};
+use symphh_engine::together::{
+    Group, Here, Notice, Offer, Sound, State, Step, Together, WATCH_ALONG, WATCHES, Way, fit, names, no_room, strange,
+};
 
 use super::along::Kept;
 use super::*;
@@ -328,6 +330,8 @@ impl Shell {
 
     /// Leave the group. One's own queue is back, paused where it was.
     pub(super) fn leave_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What was said of its film is of no interest any more.
+        self.notice.take_if(|notice| notice.starts_with(WATCHES));
         let Some(member) = self.circle.member.take() else { return };
         if let Some(line) = member.line {
             line.leave();
@@ -392,6 +396,7 @@ impl Shell {
             self.queue_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         self.show_shared(cx);
+        self.turn_to_video(cx);
         let here = self.here();
         let Some(member) = &mut self.circle.member else { return };
         if lost && !member.it.is_resting() && member.kept.is_some() {
@@ -415,12 +420,54 @@ impl Shell {
         self.carry_out(step, window, cx);
     }
 
+    /// The group has come to a video: what was of the song before it goes.
+    fn turn_to_video(&mut self, cx: &mut Context<Self>) {
+        let Some(member) = self.circle.member.as_mut().filter(|member| member.kept.is_some() && member.it.watches()) else {
+            return;
+        };
+        let entry = member.it.entry().map(|entry| entry.id.clone());
+        if member.entry == entry {
+            return;
+        }
+        (member.entry, member.over) = (entry, false);
+        self.stop();
+        self.begin_track(cx);
+        self.publish_media();
+    }
+
+    /// Whether the group is at a video, which is not played here.
+    pub(super) fn watches(&self) -> bool {
+        self.group().is_some_and(Together::watches)
+    }
+
+    /// What stands in place of the progress while the group is at a video,
+    /// `short` where there is no room for more than that.
+    pub(super) fn video_tip(&self, short: bool, p: Palette) -> Option<Div> {
+        let sign = Icon::new(Lucide::Film).text_color(p.primary);
+        let what = div().font_weight(FontWeight::MEDIUM).child(WATCHES);
+        let tip = h_flex().w_full().gap_3();
+        let tip = match short {
+            true => tip.items_center().text_xs().child(sign).child(what.flex_1().min_w_0()),
+            false => tip.p_4().items_start().rounded(px(20.)).bg(p.surface_container).child(sign).child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(what.text_sm())
+                    .child(div().text_xs().text_color(p.on_surface_variant).child(WATCH_ALONG)),
+            ),
+        };
+        self.watches().then_some(tip)
+    }
+
     /// Say something that is no longer of interest a moment later.
     fn say_briefly(&mut self, text: String, cx: &mut Context<Self>) {
         self.notice = Some(text.clone());
         cx.notify();
+        // Longer where there is more to read.
+        let shown = Duration::from_secs(5).max(Duration::from_millis(70) * text.len() as u32);
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
+            cx.background_executor().timer(shown).await;
             this.update(cx, |this, cx| {
                 if this.notice.as_ref() == Some(&text) {
                     this.notice = None;
@@ -558,7 +605,8 @@ impl Shell {
     /// The place in the group's queue of the song that follows, to fetch it
     /// ahead. One that is repeated is here already.
     pub(super) fn next_shared(&self) -> Option<usize> {
-        self.group()?.next_up().filter(|next| *next != self.position)
+        let group = self.group()?;
+        group.next_up().filter(|next| *next != self.position && group.is_song(*next))
     }
 
     /// Have the group's queue be the one that is shown.
@@ -630,22 +678,33 @@ impl Shell {
         };
         let Some(member) = &mut self.circle.member else { return };
         let missing: Vec<String> = ids.into_iter().filter(|id| !here(id) && member.looked_up.insert(id.clone())).collect();
-        let (false, Some(source)) = (missing.is_empty(), self.source(source).cloned()) else { return };
+        if missing.is_empty() {
+            return;
+        }
+        member.it.looks_up(&missing);
+        let Some(source) = self.source(source).cloned() else { return };
+        let asked = missing.clone();
         let asking = cx.background_executor().spawn(async move {
-            let groups = Groups::on(&source)?;
-            groups.map_or(Ok(Vec::new()), |groups| groups.songs(&missing))
+            anyhow::Ok(Groups::on(&source)?.map_or_else(Vec::new, |groups| groups.look_up(&missing)))
         });
         cx.spawn(async move |this, cx| {
             let found = asking.await;
             this.update(cx, |this, cx| {
                 let Some(member) = &mut this.circle.member else { return };
-                match found {
-                    Ok(songs) => member.strangers.extend(songs.into_iter().filter_map(|song| match &song.locator {
-                        Locator::Jellyfin(id) => Some((id.clone(), song)),
-                        _ => None,
-                    })),
-                    Err(err) => log::warn!("looking up songs of the group: {err:#}"),
+                let found = found.unwrap_or_else(|err| {
+                    log::warn!("looking up songs of the group: {err:#}");
+                    Vec::new()
+                });
+                let mut videos = Vec::new();
+                for found in found {
+                    let (Found::Song(track) | Found::Video(track)) = &found;
+                    let Locator::Jellyfin(id) = track.locator.clone() else { continue };
+                    if matches!(found, Found::Video(_)) {
+                        videos.push(id.clone());
+                    }
+                    member.strangers.insert(id, track.clone());
                 }
+                member.it.known(&asked, videos);
                 member.shown = None;
                 this.show_shared(cx);
             })

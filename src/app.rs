@@ -3222,6 +3222,10 @@ impl Shell {
     /// Fetch the playing track's lyrics in the background.
     fn load_lyrics(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.current().cloned() else { return };
+        if self.watches() {
+            self.lyrics = Lyrics::Missing;
+            return;
+        }
         let Some(source) = self.source(&track.source_id).cloned() else {
             self.lyrics = Lyrics::Missing;
             return;
@@ -6354,34 +6358,42 @@ impl Shell {
         ))
     }
 
-    fn notice_bar(&self, p: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let text = self.notice.clone()?;
-        Some(
-            h_flex()
-                .flex_none()
-                .mx_4()
-                .mt_4()
-                .px_4()
-                .py_2()
-                .gap_3()
-                .items_center()
-                .rounded(px(12.))
-                .bg(p.secondary_container)
-                .text_sm()
-                .text_color(p.on_secondary_container)
-                .child(div().flex_1().min_w_0().child(text))
-                .child(
-                    Button::new("dismiss-notice")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Close))
-                        .tooltip("Dismiss")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
-                            cx.notify();
-                        })),
-                ),
-        )
+    /// Something to tell the person. It floats over the foot of the page, so
+    /// that nothing moves as it comes and goes.
+    fn notice_card(&self, p: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        // The page of what is on says of a video what it is all the time.
+        let told = |text: &String| self.view == View::Player && *text == symphh_engine::together::Notice::Video.text();
+        let text = self.notice.clone().filter(|text| !told(text))?;
+        let card = h_flex()
+            .id("notice")
+            .occlude()
+            .max_w(px(560.))
+            .min_w_0()
+            .pl_4()
+            .pr_2()
+            .py_2()
+            .gap_3()
+            .items_center()
+            .rounded(px(20.))
+            .bg(p.surface_container_high)
+            .border_1()
+            .border_color(p.outline_variant)
+            .shadow_lg()
+            .text_sm()
+            .text_color(p.on_surface)
+            .child(div().flex_1().min_w_0().child(text))
+            .child(
+                Button::new("dismiss-notice")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::Close))
+                    .tooltip("Dismiss")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    })),
+            );
+        Some(div().absolute().left_0().right_0().bottom(px(16.)).px_4().flex().justify_center().child(card))
     }
 
     // ---- Pages ---------------------------------------------------------
@@ -6777,7 +6789,7 @@ impl Shell {
         let speed = self.speed();
         // Somebody else chooses the songs, and how fast they go. In a group
         // everybody is at the same place, so nobody goes faster.
-        let led = self.company.leads();
+        let led = self.company.leads() || self.watches();
         let fixed = led || self.shares();
         let open = self.open_pill;
         let pill = |id: &'static str, to: Side| {
@@ -6971,7 +6983,7 @@ impl Shell {
                         .h(px(tall))
                         .icon(Icon::new(if going { IconName::Pause } else { IconName::Play }))
                         .tooltip(if going { "Pause" } else { "Play" })
-                        .disabled((self.loading && !self.shares()) || self.company.has_paused())
+                        .disabled((self.loading && !self.shares()) || self.company.has_paused() || self.watches())
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
                 ),
             )
@@ -7032,6 +7044,7 @@ impl Shell {
             }
         };
 
+        let tip = self.video_tip(tight && layout == PlayerLayout::Stacked, p);
         let body = match layout {
             PlayerLayout::Stacked => {
                 // Roomy: the times under the seek bar, and volume and speed
@@ -7065,7 +7078,10 @@ impl Shell {
                     .justify_center()
                     .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
                     .child(v_flex().w(px(art)).gap_1().child(title).child(names))
-                    .child(v_flex().items_center().child(div().w(px(art)).child(seek)).child(under_seek))
+                    .child(match tip {
+                        Some(tip) => div().w(px(art)).child(tip),
+                        None => v_flex().items_center().child(div().w(px(art)).child(seek)).child(under_seek),
+                    })
                     .child(transport.w(px(art)))
                     .children(last_row);
                 h_flex().flex_1().min_h_0().w_full().min_w_0().child(rising(player)).children(panel_pane)
@@ -7081,9 +7097,9 @@ impl Shell {
                     .gap_3()
                     .when(alone, |rest| rest.justify_center())
                     .child(v_flex().gap_1().child(title).child(names))
-                    .child(
-                        v_flex().child(seek).child(h_flex().justify_between().child(elapsed).child(total)),
-                    )
+                    .child(tip.unwrap_or_else(|| {
+                        v_flex().child(seek).child(h_flex().justify_between().child(elapsed).child(total))
+                    }))
                     .child(if beside.pills_beside {
                         h_flex()
                             .justify_between()
@@ -7335,7 +7351,9 @@ impl Shell {
                             .px_8()
                             .text_sm()
                             .text_color(p.on_surface_variant)
-                            .child(if self.settings.auto_fetch {
+                            .child(if self.watches() {
+                                "The group is watching a video."
+                            } else if self.settings.auto_fetch {
                                 "This track has no lyrics on its source or online."
                             } else {
                                 "This track has no lyrics on its source. Online lookup is off in Settings."
@@ -10992,9 +11010,8 @@ impl Shell {
         // Behind the banner: the artist's picture, blurred to its colours, or
         // until there is one the two colours of their placeholder.
         let dark = Theme::global(cx).is_dark();
-        // Under the panel's rounded corners, unless a notice sits above the page.
-        let corner = if self.notice.is_some() { px(0.) } else { PANEL_CORNER };
-        let behind = match self.artist_banner.drawn("banner", corner, px(0.)) {
+        // Under the panel's rounded corners.
+        let behind = match self.artist_banner.drawn("banner", PANEL_CORNER, px(0.)) {
             Some(picture) => picture,
             // One is being made, or the theme is the black one, which has
             // no colour here even where there is no picture.
@@ -11007,7 +11024,7 @@ impl Shell {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded_t(corner)
+                    .rounded_t(PANEL_CORNER)
                     .bg(linear_gradient(
                         120.,
                         linear_color_stop(hsla(hue, 0.45, near, 1.), 0.),
@@ -11510,7 +11527,7 @@ impl Shell {
         let track = self.current();
         let idle = track.is_none();
         let secs = track.map(|t| t.secs).unwrap_or(0);
-        let (led, going) = (self.company.leads(), self.is_going());
+        let (led, going) = (self.company.leads() || self.watches(), self.is_going());
         let along = self.along_pill("bar-leave-along", p, cx);
         let source = track.and_then(|t| self.source(&t.source_id)).filter(|_| along.is_none()).map(|s| s.label());
         let bar_seek = self.bar_seek.clone();
@@ -11597,7 +11614,9 @@ impl Shell {
                                     .h(px(40.))
                                     .icon(Icon::new(if going { IconName::Pause } else { IconName::Play }))
                                     .tooltip(if going { "Pause" } else { "Play" })
-                                    .disabled(idle || (self.loading && !self.shares()) || self.company.has_paused())
+                                    .disabled(
+                                        idle || (self.loading && !self.shares()) || self.company.has_paused() || self.watches(),
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
                                 ),
                             )
@@ -11624,14 +11643,19 @@ impl Shell {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .w_full()
-                            .max_w(px(560.))
-                            .gap_3()
-                            .items_center()
-                            .child(time_label(format_time(self.elapsed), p).text_right())
-                            .child(div().flex_1().child(bar_seek))
-                            .child(time_label(if secs == 0 { "–".into() } else { format_time(secs) }, p)),
+                        h_flex().w_full().max_w(px(560.)).gap_3().items_center().map(|row| match self.watches() {
+                            // There is no progress of anything that plays here.
+                            true => row
+                                .justify_center()
+                                .text_xs()
+                                .text_color(p.on_surface_variant)
+                                .child(Icon::new(Lucide::Film).small().text_color(p.primary))
+                                .child(div().min_w_0().truncate().child(format!("{}. sympHH only plays music.", symphh_engine::together::WATCHES))),
+                            false => row
+                                .child(time_label(format_time(self.elapsed), p).text_right())
+                                .child(div().flex_1().child(bar_seek))
+                                .child(time_label(if secs == 0 { "–".into() } else { format_time(secs) }, p)),
+                        }),
                     ),
             )
             .child(
@@ -11674,10 +11698,10 @@ impl Shell {
                 .rounded(PANEL_CORNER)
                 .bg(p.surface)
                 .overflow_hidden()
-                .children(self.notice_bar(p, cx))
                 .child(page)
                 .child(corner_cover(false, PANEL_CORNER, p.surface_container))
-                .child(corner_cover(true, PANEL_CORNER, p.surface_container)),
+                .child(corner_cover(true, PANEL_CORNER, p.surface_container))
+                .children(self.notice_card(p, cx)),
         )
     }
 

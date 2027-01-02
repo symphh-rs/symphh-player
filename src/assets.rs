@@ -71,6 +71,7 @@ gpui_kit::assets::icon_assets!(
         Speaker,
         FolderOpen,
         Trash,
+        Film,
     ]
 );
 
