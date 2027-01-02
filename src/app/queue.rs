@@ -30,6 +30,15 @@ impl Click {
     }
 }
 
+/// What a click plays. A group is not given all of a list for a click on one
+/// of its songs.
+fn plays_for(chosen: TapPlays, in_group: bool) -> TapPlays {
+    match chosen {
+        TapPlays::List if in_group => TapPlays::One,
+        chosen => chosen,
+    }
+}
+
 impl Shell {
     /// The song at `n` of a list was clicked, this many times in a row by now.
     pub(super) fn clicked(
@@ -40,7 +49,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match Click::on(list, n, self.own.tap_plays, self.queue.is_empty()) {
+        match Click::on(list, n, plays_for(self.own.tap_plays, self.shares()), self.queue.is_empty()) {
             Some(Click::Play(songs, at)) => self.play(songs, at, window, cx),
             // The second click of a double click: once is enough.
             Some(Click::Next(_)) if clicks > 1 => {}
@@ -48,6 +57,10 @@ impl Shell {
                 let place = if self.company.leads() { "Next in your own queue" } else { "Next" };
                 self.notice = Some(format!("{place}: {}", self.library.tracks[song].title));
                 self.enqueue(vec![song], true, window, cx);
+                // Somebody would be lost by it, and that is asked about first.
+                if self.company.doubt.is_some() {
+                    self.notice = None;
+                }
             }
             None => {}
         }
@@ -114,9 +127,19 @@ impl Shell {
     }
 
     /// Add library tracks to the queue: right after the playing track, or at
-    /// the end. With nothing queued, they start playing.
+    /// the end. Where somebody who listens along would be lost by them, that is
+    /// asked about first.
     pub(super) fn enqueue(&mut self, tracks: Vec<usize>, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if tracks.is_empty() {
+        if let Some(lost) = self.lost_by(&tracks) {
+            self.ask_to_lose(lost, &tracks, next, cx);
+        } else {
+            self.add_to_queue(tracks, next, window, cx);
+        }
+    }
+
+    /// The same without asking. With nothing queued, they start playing.
+    pub(super) fn add_to_queue(&mut self, tracks: Vec<usize>, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if tracks.is_empty() || self.give_group(&tracks, self.queue.is_empty(), next, cx) {
             return;
         }
         if self.queue.is_empty() {
@@ -231,7 +254,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Click, TapPlays};
+    use super::{Click, TapPlays, plays_for};
 
     #[test]
     fn a_click_does_what_was_chosen() {
@@ -244,5 +267,12 @@ mod tests {
         }
         assert_eq!(on(1, TapPlays::Next, false), Some(Click::Next(3)));
         assert_eq!(on(1, TapPlays::Next, true), Some(Click::Play(vec![3], 0)), "there is none it could follow");
+    }
+
+    #[test]
+    fn a_group_is_given_the_song_and_not_the_list() {
+        assert_eq!(plays_for(TapPlays::List, true), TapPlays::One);
+        assert_eq!(plays_for(TapPlays::List, false), TapPlays::List);
+        assert_eq!([TapPlays::One, TapPlays::Next].map(|plays| plays_for(plays, true)), [TapPlays::One, TapPlays::Next]);
     }
 }

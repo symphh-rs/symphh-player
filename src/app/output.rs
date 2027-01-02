@@ -163,6 +163,12 @@ impl Steps {
         self.unheard += 1;
     }
 
+    /// The song is to stand where it begins for so long, as the others in a
+    /// group are not there yet.
+    pub(super) fn stand_for(&mut self, time: Duration) {
+        self.due = (time.as_secs_f32() * 10.).ceil() as u32 + 1;
+    }
+
     /// The song that was just put on does not begin at its beginning.
     pub(super) fn begin_at(&mut self, place: Duration) {
         self.begins = place;
@@ -274,9 +280,11 @@ fn is_read(player: &Player, patience: Duration) -> bool {
 }
 
 impl Shell {
-    /// Whether the music plays, or does so as soon as there is an output.
+    /// Whether the music plays, or does so as soon as there is an output, which
+    /// is what a play button shows. In a group also while somebody is waited for.
     pub(super) fn is_going(&self) -> bool {
-        self.playing || self.gone.as_ref().is_some_and(|gone| gone.goes_on)
+        let here = self.playing || self.gone.as_ref().is_some_and(|gone| gone.goes_on);
+        self.group().map_or(here, |group| group.is_going())
     }
 
     /// Say whether the music goes on once there is an output. False while
@@ -320,7 +328,8 @@ impl Shell {
         // A song of somebody who is listened along with begins within as well,
         // but behind the one that fades out.
         let known = !self.company.leads() || self.steps.reads();
-        let fades = skip > 0. && known && self.steps.let_fade(at_once, within) && !self.may_have_stopped();
+        // Under a group's song, which waits silently for the others, nothing fades.
+        let fades = skip > 0. && known && !self.shares() && self.steps.let_fade(at_once, within) && !self.may_have_stopped();
         let player = self.player.as_ref()?;
         if fades {
             self.steps.go_down(self.playing && !player.finished(), skip);
@@ -381,6 +390,7 @@ impl Shell {
             if scene.stops {
                 // Nor is what somebody else plays to be heard from the speakers.
                 self.company.stay_paused();
+                self.stay_silent();
             }
             log::warn!("the sound output is gone");
             self.wait_for_output(goes_on, at, cx);
@@ -443,6 +453,8 @@ impl Shell {
                 // Whoever is listened along with may be in another song by now.
                 if self.company.leads() {
                     self.company.try_again();
+                } else if self.shares() {
+                    self.hear_them_again();
                 } else if goes_on {
                     self.take_up(cx);
                 }
@@ -568,6 +580,27 @@ mod tests {
         gone.in_vain(Instant::now());
         assert_eq!(gone.says(), None);
         assert!(Gone::at_start().says().is_some());
+    }
+
+    #[test]
+    fn a_song_that_waits_for_the_others_of_a_group_is_not_stuck() {
+        let place = Duration::from_secs(30);
+        let mut steps = Steps::default();
+        steps.begin_at(place);
+        steps.stand_for(Duration::from_secs(3));
+        for _ in 0..30 {
+            steps.look(Some(place));
+            assert!(!steps.are_stuck() && !steps.are_doubtful());
+        }
+        // Once it is its turn it has to get on like any other.
+        (0..Steps::STUCK + 2).for_each(|_| steps.look(Some(place)));
+        assert!(steps.are_stuck());
+        // One that began gets no more time for that.
+        steps.begin_at(place);
+        steps.stand_for(Duration::from_secs(60));
+        steps.look(Some(place + Duration::from_millis(100)));
+        (0..Steps::STUCK).for_each(|_| steps.look(Some(place + Duration::from_millis(100))));
+        assert!(steps.are_stuck());
     }
 
     #[test]

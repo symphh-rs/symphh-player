@@ -73,6 +73,7 @@ gpui_kit::assets::icon_assets!(
         Speaker,
         FolderOpen,
         Trash,
+        Film,
     ]
 );
 
@@ -133,5 +134,51 @@ impl AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use gpui_kit::AssetSource as _;
+
+    use super::AppAssets;
+
+    fn named_in(folder: &Path, names: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                named_in(&path, names);
+            } else if path.extension().is_some_and(|ending| ending == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                names.extend(text.split("Lucide::").skip(1).map(|rest| {
+                    rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>()
+                }));
+            }
+        }
+        names.retain(|name| name.starts_with(|c: char| c.is_ascii_uppercase()));
+    }
+
+    /// `ListEnd` is drawn from `icons/list-end.svg`, `Repeat1` from `icons/repeat-1.svg`.
+    fn file(name: &str) -> String {
+        let mut file = String::new();
+        for c in name.chars() {
+            if !file.is_empty() && !c.is_ascii_lowercase() {
+                file.push('-');
+            }
+            file.push(c.to_ascii_lowercase());
+        }
+        format!("icons/{file}.svg")
+    }
+
+    #[test]
+    fn every_icon_that_is_used_can_be_drawn() {
+        let mut names = BTreeSet::new();
+        named_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut names);
+        assert!(names.contains("House") && names.len() > 30, "{names:?}");
+        let blank = |name: &&String| !matches!(AppAssets.load(&file(name)), Ok(Some(_)));
+        assert_eq!(names.iter().filter(blank).collect::<Vec<_>>(), Vec::<&String>::new(), "not in the list above");
     }
 }

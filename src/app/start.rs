@@ -130,7 +130,7 @@ fn to_come_back_to(page: &View) -> Option<&View> {
 
 impl Shell {
     fn has_page(&self, page: &View) -> bool {
-        is_there(page, &self.collections.playlists, &self.server_playlists, &self.library)
+        is_there(page, &self.collections.playlists, &self.server_playlists, &self.library) && !self.is_gone(page)
     }
 
     /// Open the page that is wanted first. One that is gone leaves Home.
@@ -226,13 +226,13 @@ impl Shell {
     pub(super) fn restore_asked(&mut self, queue: &[Track], position: usize) {
         let Ok(folder) = config::config_dir() else { return };
         let asked = Asked::load(&folder);
-        self.asked = asked.as_ref().map_or(0, |asked| asked.left_in(queue, position, |track| self.is_enabled(&track.source_id)));
+        self.asked = asked.as_ref().map_or(0, |asked| asked.left_in(queue, position, |track| self.may_play(&track.source_id)));
         self.saved_asked = asked;
     }
 
     pub(super) fn save_asked(&mut self) {
         // While somebody else chooses the songs, one's own are what comes back.
-        let asked = match self.company.kept() {
+        let asked = match self.kept() {
             Some(own) => Asked::noted(&own.queue, own.position, own.asked),
             None => Asked::noted(&self.queue, self.position, self.asked),
         };
@@ -260,8 +260,12 @@ impl Shell {
             return;
         };
         let untouched = self.generation == 0 && !self.is_going() && !self.loading;
-        let is_there = self.library.by_key.contains_key(&track.key());
-        match starts(untouched, self.status.get(&track.source_id), is_there) {
+        // A source that is not shown is not read, and its songs play all the same.
+        let (status, is_there) = match self.shows(&track.source_id) {
+            true => (self.status.get(&track.source_id), self.library.by_key.contains_key(&track.key())),
+            false => (Some(&Status::Ready), true),
+        };
+        match starts(untouched, status, is_there) {
             Starts::Later => return,
             Starts::Now => self.toggle_play(window, cx),
             Starts::No => {}

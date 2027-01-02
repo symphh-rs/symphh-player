@@ -107,21 +107,23 @@ impl Shell {
         let secs = self.current().map_or(0, |track| track.secs) as f32;
         let song = (secs > 0.).then(|| (secs - self.exact_position()).max(0.) / self.speed().max(0.25));
         let timer = self.sleep_at.map(|at| at.saturating_duration_since(std::time::Instant::now()).as_secs_f32());
-        // Songs that somebody else chooses do not fade into each other.
-        let blended = if self.company.leads() { 0. } else { self.settings.playback.crossfade };
+        // Songs that somebody else chooses do not fade into each other, nor do
+        // those of a group.
+        let blended = if self.company.leads() || self.shares() { 0. } else { self.settings.playback.crossfade };
         let left = left(timer, self.sleep_after_track, self.own.sleep_finishes, song, blended);
         if self.dusk.look(left, self.own.sleep_fade, self.playing) {
             self.apply_volume(single(self.volume.read(cx).value()));
         }
     }
 
-    /// The timer has run out: pause. Faded out already, the music is not to
-    /// be heard coming back for the pause.
+    /// The timer has run out: pause, or in a group be silent while the others
+    /// play on. Faded out already, the music is not to be heard coming back for
+    /// the pause.
     pub(super) fn fall_asleep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fade = self.settings.playback.fade_on_pause && !self.dusk.is_falling();
         if self.company.leads() {
             self.pause_along(fade, window, cx);
-        } else {
+        } else if !self.rest_together(window, cx) {
             self.toggle_play_with(fade, window, cx);
         }
     }

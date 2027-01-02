@@ -243,6 +243,11 @@ impl Shell {
     }
 
     pub(super) fn search_page(&self, query: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        // A source that was just switched to may still have to be read.
+        let reading = self.picks_source() && self.shown_sources().any(|source| self.is_syncing(&source.id));
+        if reading && self.library.shown_tracks == 0 {
+            return reading_library(p);
+        }
         let Results { found, rows, list, keys, .. } = &self.results;
         if rows.count() == 0 {
             return empty_state(

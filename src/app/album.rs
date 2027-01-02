@@ -46,7 +46,7 @@ impl Shell {
             .gap_2()
             .child(pill(0).primary().icon(Icon::new(IconName::Play)).label("Play").on_click(cx.listener(
                 move |this, _, window, cx| {
-                    this.shuffle = false;
+                    this.in_their_order();
                     this.play(play.to_vec(), 0, window, cx)
                 },
             )))

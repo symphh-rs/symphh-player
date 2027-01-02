@@ -259,7 +259,7 @@ impl Shell {
     /// Read the sources again that could not be read, each in its time.
     pub(super) fn try_sources_again(&mut self, cx: &mut Context<Self>) {
         for id in self.shelves.due(Instant::now()) {
-            let source = self.source(&id).filter(|source| source.enabled && !self.is_syncing(&id)).cloned();
+            let source = self.source(&id).filter(|_| self.shows(&id) && !self.is_syncing(&id)).cloned();
             if let Some(source) = source {
                 self.sync(source, cx);
             }

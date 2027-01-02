@@ -1,7 +1,8 @@
 //! The tools of the queue beside the player: songs are dragged or moved with
 //! the keyboard, what follows is cleared, and all of it is saved as a
 //! playlist. What was taken out can be put back for a moment. None of this is
-//! there while somebody else chooses the songs.
+//! there while somebody else chooses the songs. In a group songs are moved and
+//! taken out for everybody, and the rest is for one's own queue only.
 
 use std::time::Instant;
 
@@ -101,6 +102,9 @@ impl Shell {
     /// can the next one once it is too late for that.
     pub(super) fn remove_queued(&mut self, id: Id, cx: &mut Context<Self>) {
         let Some(n) = self.place_of(id).filter(|n| *n != self.position && !self.company.leads()) else { return };
+        if self.ask_group(cx, |group, _| group.remove(n)) {
+            return;
+        }
         if self.gapless_queued && self.next_up == Some(n) && !self.unline(cx) {
             return;
         }
@@ -110,7 +114,7 @@ impl Shell {
     /// Take out all that follows the playing track. One that is in the player
     /// already stays when it is too late to take it back.
     fn clear_rest(&mut self, cx: &mut Context<Self>) {
-        if self.company.leads() {
+        if self.company.leads() || self.shares() {
             return;
         }
         let lined_up = self.next_up.filter(|next| self.gapless_queued && *next > self.position);
@@ -127,13 +131,13 @@ impl Shell {
 
     /// Put back what was taken out last, where it was.
     fn undo_queue(&mut self, cx: &mut Context<Self>) {
-        if self.company.leads() {
+        if self.company.leads() || self.shares() {
             return;
         }
         let Some(undo) = self.undo.take() else { return };
         let same = undo.after.is_some() && self.queue.get(self.position).map(|entry| entry.id) == undo.after;
         // Its source may have been switched off since.
-        let stays = |(_, track): &(usize, Entry)| self.is_enabled(&track.source_id);
+        let stays = |(_, track): &(usize, Entry)| self.may_play(&track.source_id);
         // Those asked for stood right behind the playing one, so they come first.
         let asked = if same { undo.taken.iter().take(undo.asked).filter(|song| stays(song)).count() } else { 0 };
         let mut taken: Vec<_> = undo.taken.into_iter().filter(stays).collect();
@@ -165,6 +169,11 @@ impl Shell {
     /// Move a queued track to right after the playing one.
     pub(super) fn queue_next(&mut self, id: Id, cx: &mut Context<Self>) {
         let Some(n) = self.place_of(id).filter(|n| *n != self.position && !self.company.leads()) else { return };
+        // Taken out from before it, the playing one moves up by one.
+        let to = if n < self.position { self.position } else { self.position + 1 };
+        if self.ask_group(cx, |group, _| group.move_to(n, to)) {
+            return;
+        }
         if let Some(undo) = &mut self.undo {
             undo.asked_since(id, n);
         }
@@ -176,6 +185,9 @@ impl Shell {
     /// Move a queued track, so that it is at this place then.
     pub(super) fn move_queued(&mut self, id: Id, to: usize, cx: &mut Context<Self>) {
         let Some(n) = self.place_of(id).filter(|_| !self.company.leads()) else { return };
+        if self.ask_group(cx, |group, _| group.move_to(n, to)) {
+            return;
+        }
         self.rearrange(|places, queue| places.move_to(queue, n, to));
         self.plan_next(cx);
         cx.notify();
@@ -221,7 +233,7 @@ impl Shell {
             ("enter", Some(n)) if !alt => self.play_queued(n, window, cx),
             ("delete", Some(n)) if !alt => {
                 self.remove_queued(self.queue[n].id, cx);
-                self.mark_queued(n.min(self.queue.len() - 1), cx);
+                self.mark_queued(n.min(self.queue.len().saturating_sub(1)), cx);
             }
             _ => return,
         }

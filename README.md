@@ -2,8 +2,8 @@
 
 <h1 align="center">sympHH</h1>
 
-A Material-style desktop music player that plays from several sources at once:
-folders on your computer, Navidrome and other Subsonic servers, and Jellyfin.
+A Material-style desktop music player that plays from folders on your computer,
+Navidrome and other Subsonic servers, and Jellyfin, one at a time or together.
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit).
 Its engine (sources, library, lyrics and sound) is in a repository of its own,
@@ -49,11 +49,13 @@ is untested and there is no macOS build yet.
 
 ## What it does
 
-- **One library from many sources.** Albums, artists and search span every
-  source you add, and one search finds artists, albums and songs. The library is
-  there at once when the app opens, also while a server is out of reach. Covers
-  are cached locally. Tracks, albums and artists can each be sorted in several
-  ways, either way round, and stay as you sorted them.
+- **One source at a time, or all together.** The title bar names the source
+  that is shown and switches to another, while the music goes on. With Multiple
+  sources on, albums, artists and search span every source you add, and one
+  search finds artists, albums and songs. The library is there at once when the
+  app opens, also while a server is out of reach. Covers are cached locally.
+  Tracks, albums and artists can each be sorted in several ways, either way
+  round, and stay as you sorted them.
 - **Playback** with a queue, shuffle, repeat, seeking and volume. Shuffle can
   play every song once before one comes again. Songs in the queue are dragged
   into order, what follows can be cleared and brought back, and the queue saved
@@ -98,6 +100,13 @@ is untested and there is no macOS build yet.
   pauses and speed are followed. They choose the songs; your own queue comes
   back when you leave. Needs Navidrome 0.62 or later, and for them an app that
   tells the server what it plays, as sympHH does.
+- **Groups on Jellyfin.** Share one queue with others on your Jellyfin server,
+  and hear it at the same moment. The people button in the title bar lists the
+  groups and starts one with your queue. Everyone in a group can play, pause,
+  skip, seek, add, move and remove songs. Your own queue is kept, and comes
+  back when you leave. Jellyfin calls this SyncPlay, so its web player can be
+  in a group too. While a group watches a film, sympHH says so and leaves the
+  film alone; it only plays music.
 - **Smaller copies from your server.** In Settings, under Library, Streaming
   format has a Navidrome, other Subsonic or Jellyfin server send each song as
   Opus, AAC or MP3 in place of the song's own file, at a bitrate you choose
@@ -197,8 +206,12 @@ Open **Sources** and choose **Add folder** or **Add server**.
   the music the song stops now and then to wait for more.
   The seek bar is fainter where the song is not here yet. A song you leave
   stays for up to ten minutes, so that going back to it need not start over.
-- The switch beside a source hides its songs everywhere, without removing it.
-  Likes and playlists come back with it when you switch it on again.
+- With two or more sources, one is shown at a time. Pick another by the name in
+  the title bar or on the Sources page; what plays goes on, and the queue stays.
+- **Multiple sources**, on the Sources page and in Settings under Library, shows
+  them together. The switch beside a source then hides its songs everywhere,
+  without removing it. Likes and playlists come back with it when you switch it
+  on again.
 - **Options** beside a Navidrome or other Subsonic server lists its libraries.
   Songs in one you switch off stay out of your tracks, albums, artists, search
   and shuffle, but the server's playlists still play them.

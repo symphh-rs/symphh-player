@@ -44,11 +44,6 @@ impl Shell {
             .unwrap_or_default()
     }
 
-    /// Each playlist's id and name, for the menus.
-    pub(super) fn playlist_names(&self) -> Vec<(String, String)> {
-        self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect()
-    }
-
     /// Enter in the name field does what the button beside it does.
     pub(super) fn watch_playlist_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let field = self.new_playlist.clone();
@@ -179,7 +174,7 @@ impl Shell {
         self.deleted = Some(deleted);
         self.save_collections();
         let page = View::Playlist(id.into());
-        self.trail.forget(&page);
+        self.trail.forget(&self.view, |left| *left == page);
         if self.view == page {
             self.step_back(window, cx);
         }
@@ -210,8 +205,8 @@ impl Shell {
             Rc::new(move |this| this.playlist_tracks(&id))
         };
         let empty = clicked(self).is_empty();
-        let playlists = self.playlist_names();
-        row.context_menu(move |menu, _, _| {
+        row.context_menu(move |menu, _, cx| {
+            let playlists = playlists_to_offer(&shell, cx);
             let menu = if empty {
                 menu
             } else {
