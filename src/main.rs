@@ -107,7 +107,7 @@ fn main() {
                 .expect("bundled fonts load");
             app::bind_keys(cx);
             let settings = config::load_settings();
-            material::set_source(settings.palette, settings.color_style, settings.theme, None, cx);
+            material::set_source(material::Source::Palette(settings.palette), settings.color_style, settings.theme, None, cx);
 
             let (bounds, display) = window_bounds(cx);
             let options = WindowOptions {

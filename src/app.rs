@@ -3731,7 +3731,7 @@ impl Shell {
     fn update_scheme(&mut self, cx: &mut Context<Self>) {
         let cover = self.current().and_then(|t| t.cover.clone());
         if cover.is_none() || !self.settings.cover_color {
-            material::set_source(self.settings.palette, self.settings.color_style, self.settings.theme, None, cx);
+            material::set_source(material::Source::Palette(self.settings.palette), self.settings.color_style, self.settings.theme, None, cx);
             cx.notify();
         }
         let Some(path) = cover else {
@@ -3755,7 +3755,10 @@ impl Shell {
                 if this.scheme_cover.as_ref() == Some(&path) {
                     let settings = this.settings.clone();
                     this.cover_accent = found.as_ref().map(|(accent, _)| material::Rgb::from_u32(*accent));
-                    let (source, colours) = found.unwrap_or((settings.palette, Vec::new()));
+                    let (source, colours) = match found {
+                        Some((colour, colours)) => (material::Source::Cover(colour), colours),
+                        None => (material::Source::Palette(settings.palette), Vec::new()),
+                    };
                     this.cover_colours = colours;
                     if settings.cover_color {
                         material::set_source(source, settings.color_style, settings.theme, None, cx);

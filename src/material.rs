@@ -70,47 +70,61 @@ impl Palette {
     }
 }
 
+/// Shades of a picture that are one colour, shown by the strongest of them.
+struct Group {
+    colour: Rgb,
+    /// Where it sits: across the colour wheel, and how light it is.
+    place: [f64; 3],
+    chroma: f64,
+    /// How much of the picture it fills, 0..=1.
+    share: f64,
+}
+
+impl Group {
+    /// What catches the eye: a lot of the picture, or vivid.
+    fn weight(&self) -> f64 {
+        self.share * (self.chroma + 6.)
+    }
+
+    fn apart(&self, other: &Group) -> f64 {
+        self.place.iter().zip(other.place).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
+    }
+
+    fn is_grey(&self) -> bool {
+        self.chroma < GREY
+    }
+
+    /// How well it stands for the whole picture. A vivid part says more about
+    /// it than a large dull one, and what is almost black is hardly seen as a
+    /// colour.
+    fn stands_out(&self) -> f64 {
+        let seen = (self.place[2] / TONE / 40.).clamp(0.3, 1.);
+        self.share.sqrt() * self.chroma * seen
+    }
+}
+
+// Skin and beige are muted, but they are colours.
+const GREY: f64 = 10.;
+/// Lighter or darker makes less of a difference than another hue.
+const TONE: f64 = 0.7;
+
 /// The main colours of a picture, at most five that are clearly different.
 /// Shades of one colour count once. Greys only count when there is little else.
-fn top_colours(pixels: &[Rgb]) -> Vec<Rgb> {
+fn main_colours(pixels: &[Rgb]) -> Vec<Group> {
     use material_colors::hct::Hct;
     use material_colors::quantize::{Quantizer as _, QuantizerCelebi};
     const MOST: usize = 5;
     // Darker than this, no one sees a colour.
     const BLACK: f64 = 12.;
-    // Skin and beige are muted, but they are colours.
-    const GREY: f64 = 10.;
     // Closer than this, two shades are one colour.
     const ALIKE: f64 = 22.;
-    /// Shades that are one colour, shown by the strongest of them.
-    struct Group {
-        colour: Rgb,
-        /// Where it sits: across the colour wheel, and how light it is.
-        place: [f64; 3],
-        chroma: f64,
-        /// How much of the picture it fills, 0..=1.
-        share: f64,
-    }
-    impl Group {
-        /// What catches the eye: a lot of the picture, or vivid.
-        fn weight(&self) -> f64 {
-            self.share * (self.chroma + 6.)
-        }
-        fn apart(&self, other: &Group) -> f64 {
-            self.place.iter().zip(other.place).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
-        }
-        fn is_grey(&self) -> bool {
-            self.chroma < GREY
-        }
-    }
     let mut shades: Vec<Group> = QuantizerCelebi::quantize(pixels, 128)
         .color_to_count
         .into_iter()
         .filter_map(|(colour, count)| {
             let hct = Hct::new(colour);
             let (hue, chroma, tone) = (hct.get_hue().to_radians(), hct.get_chroma(), hct.get_tone());
-            // Lighter or darker makes less of a difference than another hue.
-            let place = [chroma * hue.cos(), chroma * hue.sin(), tone * 0.7];
+            let place = [chroma * hue.cos(), chroma * hue.sin(), tone * TONE];
             (tone >= BLACK).then(|| Group { colour, place, chroma, share: count as f64 / pixels.len() as f64 })
         })
         .collect();
@@ -154,7 +168,12 @@ fn top_colours(pixels: &[Rgb]) -> Vec<Rgb> {
         let best = (0..groups.len()).max_by(|&a, &b| adds(&groups[a]).total_cmp(&adds(&groups[b])));
         top.extend(best.map(|i| groups.swap_remove(i)));
     }
-    let found: Vec<Rgb> = top.into_iter().chain(greys).map(|g| g.colour).collect();
+    top.extend(greys);
+    top
+}
+
+fn top_colours(pixels: &[Rgb]) -> Vec<Rgb> {
+    let found: Vec<Rgb> = main_colours(pixels).iter().map(|group| group.colour).collect();
     if found.is_empty() { vec![Rgb::new(128, 128, 128)] } else { found }
 }
 
@@ -291,7 +310,7 @@ fn hex(c: Rgb) -> u32 {
 type Scheme = material_colors::scheme::Scheme;
 
 struct State {
-    source: u32,
+    source: Source,
     style: ColorStyle,
     black: bool,
     /// The (light, dark) schemes on screen right now.
@@ -424,33 +443,68 @@ fn theme_config(name: &str, mode: &str, s: &material_colors::scheme::Scheme) -> 
     serde_json::from_value(json).expect("built-in theme matches the theme schema")
 }
 
-/// Generate the scheme for `source` (0xRRGGBB) in `style` and apply it everywhere.
-pub fn set_source(source: u32, style: ColorStyle, choice: ThemeChoice, window: Option<&Window>, cx: &mut App) {
+/// Where the colour of the app comes from, as 0xRRGGBB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Source {
+    /// Chosen in the settings.
+    Palette(u32),
+    /// Taken from a cover.
+    Cover(u32),
+}
+
+/// The light and the dark scheme of a colour.
+fn schemes(source: Source, style: ColorStyle) -> (Scheme, Scheme) {
+    use material_colors::dynamic_color::Variant;
+    use material_colors::hct::Hct;
+    let (Source::Palette(colour) | Source::Cover(colour)) = source;
+    let from = Hct::new(Rgb::from_u32(colour));
+    let covers = matches!(source, Source::Cover(_));
+    let variant = match style {
+        // Any hue Material gave to a grey would be made up.
+        _ if covers && from.get_chroma() < GREY => Variant::Monochrome,
+        ColorStyle::Tonal => Variant::TonalSpot,
+        ColorStyle::Vibrant => Variant::Vibrant,
+        ColorStyle::Expressive => Variant::Expressive,
+        ColorStyle::Faithful => Variant::Fidelity,
+        ColorStyle::Mono => Variant::Monochrome,
+    };
+    let theme = ThemeBuilder::with_source(Rgb::from_u32(colour)).variant(variant).build();
+    let (mut light, mut dark) = (theme.schemes.light, theme.schemes.dark);
+    let strong = from.get_chroma() >= 40.;
+    match style {
+        _ if variant == Variant::Monochrome => {}
+        // Material lightens a dark theme's accent to a pastel, which turns
+        // a cover's red into salmon. Faithful keeps the colour itself:
+        // same hue, as strong as it comes, light enough to read on dark.
+        ColorStyle::Faithful if strong => {
+            dark.primary = Hct::from(from.get_hue(), from.get_chroma().max(80.), 58.).into();
+            dark.on_primary = Hct::from(from.get_hue(), 30., 6.).into();
+        }
+        // Nor is the pastel the cover's own: it is the same for all covers of
+        // about that hue. So the accent is as strong as it is there, like the
+        // seek bar beside it, and with Vibrant stronger.
+        ColorStyle::Tonal | ColorStyle::Vibrant if covers => {
+            let (hue, chroma) = (from.get_hue(), from.get_chroma());
+            let chroma = if style == ColorStyle::Vibrant { (chroma * 1.5).max(64.) } else { chroma.max(28.) };
+            let (darkest, lightest) = tones(true);
+            dark.primary = Hct::from(hue, chroma, from.get_tone().clamp(darkest + 8., lightest - 8.)).into();
+            dark.on_primary = Hct::from(hue, chroma.min(30.), 8.).into();
+            let (darkest, lightest) = tones(false);
+            light.primary = Hct::from(hue, chroma, from.get_tone().clamp(darkest, lightest - 8.)).into();
+            light.on_primary = Rgb::new(255, 255, 255);
+        }
+        _ => {}
+    }
+    (light, dark)
+}
+
+/// Generate the scheme for `source` in `style` and apply it everywhere.
+pub fn set_source(source: Source, style: ColorStyle, choice: ThemeChoice, window: Option<&Window>, cx: &mut App) {
     let black = choice == ThemeChoice::Black;
     let unchanged =
         cx.try_global::<State>().is_some_and(|s| s.source == source && s.style == style && s.black == black);
     if !unchanged {
-        use material_colors::dynamic_color::Variant;
-        let variant = match style {
-            ColorStyle::Tonal => Variant::TonalSpot,
-            ColorStyle::Vibrant => Variant::Vibrant,
-            ColorStyle::Expressive => Variant::Expressive,
-            ColorStyle::Faithful => Variant::Fidelity,
-            ColorStyle::Mono => Variant::Monochrome,
-        };
-        let theme = ThemeBuilder::with_source(Rgb::from_u32(source)).variant(variant).build();
-        let (light, mut dark) = (theme.schemes.light, theme.schemes.dark);
-        if style == ColorStyle::Faithful {
-            // Material lightens a dark theme's accent to a pastel, which turns
-            // a cover's red into salmon. Faithful keeps the colour itself:
-            // same hue, as strong as it comes, light enough to read on dark.
-            use material_colors::hct::Hct;
-            let from = Hct::new(Rgb::from_u32(source));
-            if from.get_chroma() >= 40. {
-                dark.primary = Hct::from(from.get_hue(), from.get_chroma().max(80.), 58.).into();
-                dark.on_primary = Hct::from(from.get_hue(), 30., 6.).into();
-            }
-        }
+        let (light, mut dark) = schemes(source, style);
         if black {
             // True black behind everything; raised surfaces stay barely lifted.
             dark.surface = Rgb::new(0, 0, 0);
@@ -512,29 +566,17 @@ pub fn colours_from_image(path: &Path) -> Option<(u32, Vec<Rgb>)> {
     Some((hex(source_from_pixels(&pixels)?), top_colours(&pixels)))
 }
 
-/// The usual pick is the colour that fills much of the picture. A cover
-/// that is mostly black, white or grey has no such colour, though its small
-/// accent (red lettering on black, say) is what gives it its look. So when
-/// the usual pick comes out grey, the vivid pixels alone decide.
+/// The one of a picture's main colours that stands for it. A picture in black
+/// and white has none, and gets a grey: what Material picks for it is a blue
+/// of its own that is nowhere to be seen.
 fn source_from_pixels(pixels: &[Rgb]) -> Option<Rgb> {
-    use material_colors::hct::Hct;
     if pixels.is_empty() {
         return None;
     }
-    let usual = material_colors::image::extract_color(pixels);
-    let is_vivid = |c: &Rgb| {
-        let hct = Hct::new(*c);
-        hct.get_chroma() >= 36. && (12.0..=92.).contains(&hct.get_tone())
-    };
-    if Hct::new(usual).get_chroma() >= 20. {
-        return Some(usual);
-    }
-    let vivid: Vec<Rgb> = pixels.iter().filter(|c| is_vivid(c)).copied().collect();
-    // A handful of stray pixels is noise, not an accent.
-    if vivid.len() * 400 < pixels.len() {
-        return Some(usual);
-    }
-    Some(material_colors::image::extract_color(&vivid))
+    let all = main_colours(pixels);
+    let colours = all.iter().filter(|group| !group.is_grey());
+    let best = colours.max_by(|a, b| a.stands_out().total_cmp(&b.stands_out())).or(all.first());
+    Some(best.map_or(Rgb::new(128, 128, 128), |group| group.colour))
 }
 
 /// Placeholder album art: a tonal gradient from a hue (0.0..1.0).
@@ -553,8 +595,75 @@ pub fn art(hue: f32, size: Pixels, radius: Pixels) -> Div {
 #[cfg(test)]
 mod source_tests {
     // Not `super::*`: that brings in GPUI's own `test` attribute.
-    use super::{Rgb, source_from_pixels};
+    use super::{ColorStyle, Rgb, Source, schemes, source_from_pixels};
+    use material_colors::dynamic_color::Variant;
     use material_colors::hct::Hct;
+    use material_colors::theme::ThemeBuilder;
+
+    /// How well `a` is read on `b`: 4.5 is enough for text.
+    fn contrast(a: Rgb, b: Rgb) -> f64 {
+        let bright = |c: Rgb| {
+            let part = |v: u8| {
+                let v = v as f64 / 255.;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(c.red) + 0.7152 * part(c.green) + 0.0722 * part(c.blue)
+        };
+        let (a, b) = (bright(a), bright(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn a_vivid_part_stands_for_a_dark_cover() {
+        // Night blue for the most part, which is hardly seen, and red lights.
+        let mut pixels = vec![Rgb::new(12, 38, 90); 4000];
+        pixels.extend(vec![Rgb::new(199, 17, 63); 400]);
+        let hct = Hct::new(source_from_pixels(&pixels).unwrap());
+        assert!(hct.get_hue() < 40. || hct.get_hue() > 340., "hue {}", hct.get_hue());
+    }
+
+    #[test]
+    fn a_cover_in_greys_gets_no_colour_that_is_not_on_it() {
+        let mut pixels = vec![Rgb::new(3, 3, 3); 4000];
+        pixels.extend(vec![Rgb::new(235, 235, 235); 900]);
+        let found = source_from_pixels(&pixels).unwrap();
+        assert!(Hct::new(found).get_chroma() < 10., "{found:?}");
+        for style in [ColorStyle::Tonal, ColorStyle::Vibrant, ColorStyle::Expressive, ColorStyle::Faithful] {
+            let (light, dark) = schemes(Source::Cover(super::hex(found)), style);
+            for colour in [light.primary, dark.primary, dark.secondary_container, dark.surface] {
+                assert!(Hct::new(colour).get_chroma() < 8., "{style:?}: {colour:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_covers_theme_has_the_covers_colour_and_can_be_read() {
+        // Of many hues, dark and light, dull and vivid.
+        for colour in [0x0C265A, 0xC7113F, 0x1CCC9A, 0x19614D, 0x7C5185, 0xDCB93E, 0x5A7DA5, 0xE9AD9E, 0xCDDDB9, 0xFCFCBB, 0x2D2B5A] {
+            let own = Hct::new(Rgb::from_u32(colour));
+            for style in [ColorStyle::Tonal, ColorStyle::Vibrant] {
+                let (light, dark) = schemes(Source::Cover(colour), style);
+                for scheme in [light, dark] {
+                    let apart = (Hct::new(scheme.primary).get_hue() - own.get_hue()).abs();
+                    assert!(apart.min(360. - apart) < 12., "{colour:06x} {style:?}: {:?}", scheme.primary);
+                    assert!(contrast(scheme.primary, scheme.on_primary) >= 4.5, "{colour:06x} {style:?}: a button's words");
+                    assert!(contrast(scheme.primary, scheme.surface) >= 3., "{colour:06x} {style:?}: on the page");
+                }
+            }
+        }
+        // As strong as on the cover, where Material makes every one of them a pastel.
+        let (_, dark) = schemes(Source::Cover(0xC7113F), ColorStyle::Tonal);
+        assert!(Hct::new(dark.primary).get_chroma() > 55., "{:?}", dark.primary);
+    }
+
+    #[test]
+    fn a_chosen_palette_looks_as_it_did() {
+        for (_, colour) in super::PALETTES {
+            let material = ThemeBuilder::with_source(Rgb::from_u32(colour)).variant(Variant::TonalSpot).build().schemes;
+            let (light, dark) = schemes(Source::Palette(colour), ColorStyle::Tonal);
+            assert_eq!((light.primary, dark.primary), (material.light.primary, material.dark.primary));
+        }
+    }
 
     #[test]
     fn a_small_vivid_accent_colours_a_grey_cover() {
