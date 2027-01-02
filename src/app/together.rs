@@ -77,6 +77,10 @@ impl Circle {
         self.member.as_ref()?.kept.as_ref()
     }
 
+    pub(super) fn kept_mut(&mut self) -> Option<&mut Kept> {
+        self.member.as_mut()?.kept.as_mut()
+    }
+
     /// The source of the group one is in or on the way into.
     pub(super) fn source(&self) -> Option<&str> {
         self.member.as_ref().map(|member| member.source_id.as_str())

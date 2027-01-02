@@ -2220,10 +2220,15 @@ impl Shell {
         let listed = self.artist_pictures.get(&source.id).map(Vec::as_slice).unwrap_or_default();
         missing.extend(wanted_pictures(&self.library, listed));
         missing.retain(|(_, path)| sources::wants_cover(path) && self.downloading.insert(path.clone()));
+        // From here on it is known which are still to come.
+        if self.adopt_queue_covers() {
+            self.show_queue_covers(cx);
+        }
         if missing.is_empty() {
             return;
         }
         cx.spawn(async move |this, cx| {
+            let mut given_up = false;
             for batch in missing.chunks(16) {
                 let task = cx.background_executor().spawn({
                     let (source, batch) = (source.clone(), batch.to_vec());
@@ -2231,17 +2236,20 @@ impl Shell {
                 });
                 if let Err(err) = task.await {
                     log::warn!("covers for {}: {err:#}", source.id);
+                    given_up = true;
                     break;
                 }
                 // Only fill in the new covers: no re-sort, no scroll jump.
                 let alive = this.update(cx, |this, cx| {
                     let shown = this.shows(&source.id);
-                    let awaited = !shown && this.queue_awaits_covers(&source.id);
-                    if awaited || shown && this.library.refresh_covers() {
-                        this.adopt_queue_covers();
-                        this.publish_media();
-                        this.update_scheme(cx);
+                    if shown && this.library.refresh_covers() {
                         cx.notify();
+                    }
+                    // The library may have had them already, from when the
+                    // artists' pictures were put in or it was made anew. So
+                    // the queue is looked at either way.
+                    if this.adopt_queue_covers() {
+                        this.show_queue_covers(cx);
                     }
                     if shown {
                         this.make_collages(cx);
@@ -2253,11 +2261,17 @@ impl Shell {
                     break;
                 }
             }
-            // Done or given up: either way these can be asked for again.
-            this.update(cx, |this, _| {
+            // Done or given up: either way these can be asked for again, and
+            // the queue is kept with the covers it has now. Those that did not
+            // come, though all were asked for, are not waited for any more.
+            this.update(cx, |this, cx| {
                 for (_, path) in &missing {
                     this.downloading.remove(path);
                 }
+                if !given_up && this.adopt_queue_covers() {
+                    this.show_queue_covers(cx);
+                }
+                this.queue_rev += 1;
             })
             .ok();
         })
@@ -2299,20 +2313,46 @@ impl Shell {
         self.queue.iter().any(|t| t.source_id == source && t.cover.is_none() && t.cover_id.is_some())
     }
 
+    /// Have queued tracks shown with the cover the library has for them, also
+    /// those put aside while somebody else's are on. One that is replaced stays
+    /// until the new one is here; `asked_soon`: no cover was asked for yet.
+    /// Whether any changed.
+    fn renew_queue_covers(&mut self, asked_soon: bool) -> bool {
+        let aside = self.company.kept_mut().into_iter().chain(self.circle.kept_mut()).flat_map(|kept| &mut kept.queue);
+        let coming = |cover: &PathBuf| asked_soon || self.downloading.contains(cover);
+        self.library.renew_covers(self.queue.iter_mut().chain(aside), coming)
+    }
+
+    /// The queue has other covers: show that, also outside the window.
+    fn show_queue_covers(&mut self, cx: &mut Context<Self>) {
+        self.publish_media();
+        self.update_scheme(cx);
+        cx.notify();
+    }
+
     /// Give queued tracks the covers that arrived after they were queued.
-    fn adopt_queue_covers(&mut self) {
+    /// Whether any changed.
+    fn adopt_queue_covers(&mut self) -> bool {
+        let mut changed = false;
+        let mut give = |track: &mut Track, cover: Option<PathBuf>| {
+            changed |= cover.is_some();
+            track.cover = cover;
+        };
         for source in self.sources.iter().map(|s| s.id.clone()).collect::<Vec<_>>() {
             let lacks = |t: &Track| t.cover.is_none() && t.source_id == source;
             let wanted = self.queue.iter().filter(|t| lacks(t)).map(|t| &t.locator).collect();
             let known = self.songs_out_of_sight(&source, &wanted);
             for track in self.queue.iter_mut().filter(|t| lacks(t)) {
-                track.cover = known.get(&track.locator).and_then(|known| known.cover.clone());
+                give(track, known.get(&track.locator).and_then(|known| known.cover.clone()));
             }
         }
-        for track in self.queue.iter_mut().filter(|t| t.cover.is_none()) {
+        // One the library does not have can be of an album it has.
+        let by_key = &self.library.by_key;
+        for track in self.queue.iter_mut().filter(|t| t.cover.is_none() && !by_key.contains_key(&t.key())) {
             let album = self.library.albums.iter().find(|a| a.title == track.album && a.artist == track.album_artist);
-            track.cover = album.and_then(|a| a.cover.clone());
+            give(track, album.and_then(|a| a.cover.clone()));
         }
+        self.renew_queue_covers(false) || changed
     }
 
     /// Rebuild the library from what each source that is shown last synced, and
@@ -2331,6 +2371,10 @@ impl Shell {
         let artists: Vec<String> =
             self.home_artists.iter().filter_map(|&artist| self.library.artists.get(artist)).map(|a| a.name.clone()).collect();
         self.library = Library::build_with(of_shown(&self.synced), of_shown(&self.aside));
+        if self.renew_queue_covers(true) {
+            self.queue_rev += 1;
+            self.show_queue_covers(cx);
+        }
         // Found again, it stays as it was, so that Home does not change under
         // the user with every sync. Others are picked only for a row that
         // has lost one of its own, or had none yet.
@@ -2631,11 +2675,12 @@ impl Shell {
                     if this.cover_epoch != epoch {
                         return false;
                     }
-                    if found && this.library.refresh_covers() {
-                        this.adopt_queue_covers();
-                        this.publish_media();
-                        this.update_scheme(cx);
+                    if found {
+                        this.library.refresh_covers();
                         cx.notify();
+                        if this.adopt_queue_covers() {
+                            this.show_queue_covers(cx);
+                        }
                     }
                     true
                 });
