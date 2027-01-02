@@ -7375,7 +7375,7 @@ dependencies = [
 
 [[package]]
 name = "symphh"
-version = "0.0.22-beta"
+version = "0.0.23-beta"
 dependencies = [
  "anyhow",
  "cpal",
