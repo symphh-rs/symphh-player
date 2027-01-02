@@ -87,6 +87,10 @@ pub struct Own {
     pub visual_smoothness: u32,
     /// How large it is drawn, in percent of the room there is.
     pub visual_size: u32,
+    /// The lyrics stand in the middle, over a drawing that has the whole
+    /// window, with the styles that can have them there. With the others they
+    /// are at the side that the engine's settings name.
+    pub visual_lyrics_centred: bool,
     /// After how many seconds its controls go. 0: they stay.
     pub visual_hides_after: u32,
     /// It opens in full screen, and not in the window as it is.
@@ -129,6 +133,7 @@ impl Default for Own {
             visual_strength: 100,
             visual_smoothness: 0,
             visual_size: 100,
+            visual_lyrics_centred: false,
             visual_hides_after: 3,
             visual_fullscreen: true,
             track_sort: TrackSort::default(),
@@ -229,6 +234,7 @@ impl Own {
             visual_strength: of.visual_strength,
             visual_smoothness: of.visual_smoothness,
             visual_size: of.visual_size,
+            visual_lyrics_centred: of.visual_lyrics_centred,
             visual_hides_after: of.visual_hides_after,
             visual_fullscreen: of.visual_fullscreen,
             ..self.clone()
@@ -369,13 +375,14 @@ mod tests {
     #[test]
     fn the_visualiser_is_as_before_until_something_is_chosen() {
         let (own, left_out) = read(br#"{"goes_on": true}"#);
-        assert!(!left_out && own.visual_fullscreen);
+        assert!(!left_out && own.visual_fullscreen && !own.visual_lyrics_centred);
         let numbers = |own: &Own| [own.visual_strength, own.visual_smoothness, own.visual_size, own.visual_hides_after];
         assert_eq!(numbers(&own), [100, 0, 100, 3]);
         let chosen = Own {
             visual_strength: 150,
             visual_smoothness: 40,
             visual_size: 60,
+            visual_lyrics_centred: true,
             visual_hides_after: 0,
             visual_fullscreen: false,
             ..own.clone()

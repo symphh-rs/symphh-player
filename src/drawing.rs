@@ -117,12 +117,14 @@ pub fn paint_halo(
 }
 
 /// Lines behind lines, like a mountain range seen from the front: the nearest
-/// is the sound now, and each one behind it a moment longer ago.
+/// is the sound now, and each one behind it a moment longer ago. Where they
+/// are to fill the window (`fills`) they go from side to side.
 pub fn paint_ridges(
     levels: &[f32],
     (past, part, number): (&[Vec<f32>], f32, usize),
     bounds: Bounds<Pixels>,
     ink: &Ink,
+    fills: bool,
     p: Palette,
     window: &mut Window,
 ) {
@@ -130,7 +132,7 @@ pub fn paint_ridges(
     /// How many gaps between lines the tallest hill is high.
     const TALL: f32 = 8.;
     let (left, top, width, height) = plain(bounds);
-    let wide = (width * 0.94).min(height * 1.7);
+    let wide = if fills { width } else { (width * 0.94).min(height * 1.7) };
     let x0 = left + (width - wide) / 2.;
     let gap = height / (RIDGES as f32 + TALL * 0.8);
     let stroke = (height * 0.0032).clamp(1.2, 5.);
@@ -180,14 +182,28 @@ pub fn paint_ridges(
 }
 
 /// A field of dots that swell from the middle row with the sound, and a ring
-/// that runs outwards from the centre with every beat.
-pub fn paint_dots(levels: &[f32], beats: &[f32], bounds: Bounds<Pixels>, ink: &Ink, p: Palette, window: &mut Window) {
+/// that runs outwards from the centre with every beat. Where it is to fill the
+/// window (`fills`) it has as many rows as that takes.
+pub fn paint_dots(
+    levels: &[f32],
+    beats: &[f32],
+    bounds: Bounds<Pixels>,
+    ink: &Ink,
+    fills: bool,
+    p: Palette,
+    window: &mut Window,
+) {
     let (left, top, width, height) = plain(bounds);
     let columns = levels.len().max(1);
     let pitch = width / columns as f32;
     // An odd number, so that one row is the middle.
-    let rows = ((height / pitch) as usize).clamp(3, 35);
-    let rows = rows - (1 - rows % 2);
+    let rows = match fills {
+        true => dot_rows(height, pitch),
+        false => {
+            let rows = ((height / pitch) as usize).clamp(3, 35);
+            rows - (1 - rows % 2)
+        }
+    };
     let half = (rows / 2) as f32;
     let (cx, cy) = (left + width / 2., top + height / 2.);
     let idle = p.on_surface.opacity(0.13);
@@ -215,23 +231,46 @@ pub fn paint_dots(levels: &[f32], beats: &[f32], bounds: Bounds<Pixels>, ink: &I
     }
 }
 
+/// How many rows of dots `pitch` apart reach over `height`, the outermost cut
+/// by its edges at most. An odd number, so that one is the middle.
+fn dot_rows(height: f32, pitch: f32) -> usize {
+    let rows = ((height / pitch.max(1.)).ceil() as usize).clamp(3, 99);
+    rows + (1 - rows % 2)
+}
+
+/// How many rows of the meter's lights fill a window `height` high, with
+/// columns `across` wide: so many that a light keeps its shape.
+fn led_rows(height: f32, across: f32) -> usize {
+    ((height * 1.9 / across.max(1.)).round() as usize).clamp(10, 70)
+}
+
 /// The lights of a hi-fi's level meter, with the recent high of each column.
-pub fn paint_led(levels: &[f32], peaks: &[f32], bounds: Bounds<Pixels>, ink: &Ink, p: Palette, window: &mut Window) {
-    const ROWS: usize = 28;
+/// Where they are to fill the window (`fills`) they go from side to side.
+pub fn paint_led(
+    levels: &[f32],
+    peaks: &[f32],
+    bounds: Bounds<Pixels>,
+    ink: &Ink,
+    fills: bool,
+    p: Palette,
+    window: &mut Window,
+) {
     let (left, top, width, height) = plain(bounds);
     let columns = crate::visualizer::pairs(levels);
     // Lights are wide and low; a very wide window doesn't stretch them.
-    let wide = width.min(height * 2.3);
-    let (across, down) = (wide / columns.len().max(1) as f32, height / ROWS as f32);
+    let wide = if fills { width } else { width.min(height * 2.3) };
+    let across = wide / columns.len().max(1) as f32;
+    let rows = if fills { led_rows(height, across) } else { 28 };
+    let down = height / rows as f32;
     let (w, h) = (across * 0.82, down * 0.62);
     let x0 = left + (width - wide) / 2. + (across - w) / 2.;
     let unlit = p.on_surface.opacity(0.07);
     for (column, level) in columns.iter().enumerate() {
-        let lit = (level * ROWS as f32).round() as usize;
-        let peak = peaks.get(column).map_or(0, |peak| (peak * ROWS as f32).round() as usize);
-        for row in 0..ROWS {
+        let lit = (level * rows as f32).round() as usize;
+        let peak = peaks.get(column).map_or(0, |peak| (peak * rows as f32).round() as usize);
+        for row in 0..rows {
             let spot = at(x0 + column as f32 * across, top + height - (row + 1) as f32 * down);
-            let light = ink.layer(row as f32 / ROWS as f32 * 0.75);
+            let light = ink.layer(row as f32 / rows as f32 * 0.75);
             let colour = if row < lit {
                 light
             } else if row + 1 == peak {
@@ -244,9 +283,43 @@ pub fn paint_led(levels: &[f32], peaks: &[f32], bounds: Bounds<Pixels>, ink: &In
     }
 }
 
+/// A grid of cells in the shape of type that covers `width` by `height` screen
+/// pixels from edge to edge, standing on the lower one, with its columns and
+/// rows. They are about as wide as `columns` of them would need to be.
+fn covering(width: f32, height: f32, columns: usize) -> (CellGrid, usize, usize) {
+    let wide = (width / columns.max(1) as f32).round().max(5.);
+    let high = (wide / 0.6).round();
+    let (columns, rows) = ((width / wide).ceil().max(1.), (height / high).ceil().max(1.));
+    let origin = (((width - wide * columns) / 2.).round() as i32, (height - high * rows).round() as i32);
+    (CellGrid { cell: (wide as i32, high as i32), origin }, columns as usize, rows as usize)
+}
+
+/// The same run of `values` in `count` steps.
+fn spread(values: &[f32], count: usize) -> Vec<f32> {
+    if count == values.len() || values.is_empty() {
+        return values.to_vec();
+    }
+    let last = values.len() - 1;
+    (0..count)
+        .map(|n| {
+            let at = n as f32 * last as f32 / (count - 1).max(1) as f32;
+            let low = (at as usize).min(last);
+            values[low] + (values[(low + 1).min(last)] - values[low]) * (at - low as f32)
+        })
+        .collect()
+}
+
 /// Draw one of the ASCII visualiser styles into `bounds`: characters as shapes,
-/// in cells of whole screen pixels.
-pub fn paint_ascii(style: Visualizer, levels: &[f32], bounds: Bounds<Pixels>, ink: Hsla, window: &mut Window) {
+/// in cells of whole screen pixels. Where they are to fill the window (`fills`)
+/// there are as many cells as that takes, and the sound is spread over them.
+pub fn paint_ascii(
+    style: Visualizer,
+    levels: &[f32],
+    bounds: Bounds<Pixels>,
+    ink: Hsla,
+    fills: bool,
+    window: &mut Window,
+) {
     let scale = window.scale_factor();
     let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let (width, height) = (f32::from(bounds.size.width) * scale, f32::from(bounds.size.height) * scale);
@@ -256,7 +329,21 @@ pub fn paint_ascii(style: Visualizer, levels: &[f32], bounds: Bounds<Pixels>, in
     };
     if style == Visualizer::AsciiBars {
         // Bars two characters wide, with one character between them.
-        let (grid, rows) = CellGrid::fill(width, height, (levels.len() * 3).saturating_sub(1), 24..=40);
+        let cells = (levels.len() * 3).saturating_sub(1);
+        let (grid, rows, bars) = match fills {
+            true => {
+                let (grid, columns, rows) = covering(width, height, cells);
+                // As many whole bars as there is width for.
+                let bars = ((columns + 1) / 3).max(1);
+                let spare = width - ((bars * 3 - 1) as i32 * grid.cell.0) as f32;
+                (CellGrid { origin: ((spare / 2.).round() as i32, grid.origin.1), ..grid }, rows, bars)
+            }
+            false => {
+                let (grid, rows) = CellGrid::fill(width, height, cells, 24..=40);
+                (grid, rows, levels.len())
+            }
+        };
+        let levels = &spread(levels, bars);
         let (x0, y0) = place(&grid);
         let (wide, high) = grid.cell;
         // A hair between the rows, which is what makes them characters.
@@ -279,7 +366,17 @@ pub fn paint_ascii(style: Visualizer, levels: &[f32], bounds: Bounds<Pixels>, in
     // The same smooth curve the Line style draws, in characters: steady from
     // frame to frame, unlike a raw waveform.
     let centred: Vec<f32> = curve(levels, 2, false).iter().map(|level| level * 2. - 1.).collect();
-    let (grid, rows) = CellGrid::fill(width, height, centred.len(), 24..=40);
+    let (grid, rows, columns) = match fills {
+        true => {
+            let (grid, columns, rows) = covering(width, height, centred.len());
+            (grid, rows, columns)
+        }
+        false => {
+            let (grid, rows) = CellGrid::fill(width, height, centred.len(), 24..=40);
+            (grid, rows, centred.len())
+        }
+    };
+    let centred = spread(&centred, columns);
     let (x0, y0) = place(&grid);
     let (wide, high) = (grid.cell.0 as f32, grid.cell.1 as f32);
     let thick = (high * 0.11).round().max(1.);
@@ -311,7 +408,7 @@ pub fn paint_ascii(style: Visualizer, levels: &[f32], bounds: Bounds<Pixels>, in
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
-    use super::angle_at;
+    use super::{angle_at, covering, dot_rows, led_rows, spread};
 
     #[test]
     fn a_ring_starts_at_the_top_and_turns_by_what_it_is_given() {
@@ -320,5 +417,42 @@ mod tests {
         assert!(angle_at(2, 8, 0.).abs() < 1e-6, "a quarter of the way round points right");
         assert!((angle_at(0, 8, 0.5) - (0.5 - FRAC_PI_2)).abs() < 1e-6);
         assert!((angle_at(8, 8, 0.) - angle_at(0, 8, 0.) - TAU).abs() < 1e-5, "once round");
+    }
+
+    const WINDOWS: [(f32, f32); 5] = [(960., 640.), (960., 1400.), (1280., 800.), (2560., 1440.), (3440., 1440.)];
+
+    #[test]
+    fn what_fills_the_window_leaves_no_edge_free() {
+        for (width, height) in WINDOWS {
+            let pitch = width / 48.;
+            let rows = dot_rows(height, pitch);
+            assert!(rows % 2 == 1 && rows as f32 * pitch >= height, "{rows} rows in {height}");
+            assert!((rows - 2) as f32 * pitch < height, "none is out of sight");
+            for columns in [95, 143] {
+                let (grid, across, down) = covering(width, height, columns);
+                let ((wide, high), (left, top)) = (grid.cell, grid.origin);
+                assert!(left <= 0 && left + across as i32 * wide >= width as i32);
+                assert!(top <= 0 && top + down as i32 * high == height as i32, "on the lower edge");
+                assert!((wide as f32 / high as f32 - 0.6).abs() < 0.05, "in the shape of type");
+                assert!(across * down < 20_000, "{across} by {down} cells");
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_of_the_meter_keeps_its_shape() {
+        for (width, height) in WINDOWS {
+            let across = width / 24.;
+            let down = height / led_rows(height, across) as f32;
+            assert!((1.7..2.1).contains(&(across / down)), "{across} by {down}");
+        }
+    }
+
+    #[test]
+    fn spread_wider_the_sound_is_the_same() {
+        let levels = [0., 1., 0.5];
+        assert_eq!(spread(&levels, 3), levels);
+        assert_eq!(spread(&levels, 5), [0., 0.5, 1., 0.75, 0.5]);
+        assert_eq!((spread(&levels, 1), spread(&[], 4)), (vec![0.], vec![]));
     }
 }

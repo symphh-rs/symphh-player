@@ -134,7 +134,8 @@ is untested and there is no macOS build yet.
   it in Settings. Search uses it too, to find kanji names typed in Latin
   letters. Without one, kana are still read and kanji are left as they are.
 - **Visualiser** in 24 styles, fullscreen or in the window, as strong, as
-  smooth and as large as you like it.
+  smooth and as large as you like it, with the lyrics
+  beside it or, where no cover is in its middle, over it.
 - **Colour** taken from the playing album's cover, or from a palette, with
   light, dark and true-black themes.
 - **Desktop integration** on Linux through MPRIS: media keys, shell widgets

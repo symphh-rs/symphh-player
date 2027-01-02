@@ -5,6 +5,7 @@ mod album;
 mod along;
 mod arrange;
 mod arranging;
+mod centred;
 mod equaliser;
 mod fades;
 mod headphones;
@@ -650,6 +651,11 @@ impl LyricFit {
     fn height(&self, lines: usize) -> f32 {
         lines as f32 * (self.text + self.gap) + 2. * self.extra
     }
+}
+
+/// Whether lyrics in that place may take several rows for a line.
+fn wraps(place: Option<LyricPlace>) -> bool {
+    !matches!(place, Some(LyricPlace::Above | LyricPlace::Below))
 }
 
 /// Text size of the furigana over text of `size`.
@@ -7974,18 +7980,23 @@ impl Shell {
         (self.has_furigana(), if reading { READING_ROW } else { 0. } + if english { ENGLISH_ROW } else { 0. })
     }
 
+    /// Where the lyrics stand with the style that is on. `None`: in the
+    /// middle, over the drawing.
+    fn visual_lyric_place(&self) -> Option<LyricPlace> {
+        centred::place(&self.own, self.settings.visual_layout, self.settings.visualizer)
+    }
+
     /// The sizes of the visualiser's lyrics in a room of `room`, or `None`
     /// when there are none to show. Only timed lyrics can be followed.
     fn visual_lyric_fit(&self, room: (f32, f32)) -> Option<LyricFit> {
         self.visual_lyric_at.filter(|_| self.settings.visual_lyrics)?;
         let layout = self.settings.visual_layout;
-        let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
         let (furigana, under) = self.visual_lyric_kind();
-        Some(LyricFit::new(layout.lines(), beside, room, furigana, under))
+        Some(LyricFit::new(layout.lines(), wraps(self.visual_lyric_place()), room, furigana, under))
     }
 
-    /// The lyrics beside, above or below the visualiser, the sung line in the
-    /// middle of a box `height` high. Beside the drawing they may also use
+    /// The lyrics beside, above, below or over the visualiser, the sung line in
+    /// the middle of a box `height` high. Beside the drawing they may also use
     /// the `spare` room it leaves on their side.
     fn visual_lyrics(
         &self,
@@ -7997,7 +8008,9 @@ impl Shell {
     ) -> Option<AnyElement> {
         let Lyrics::Ready(lines) = &self.lyrics else { return None };
         let layout = self.settings.visual_layout;
-        let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
+        let place = self.visual_lyric_place();
+        // Above or below the drawing there is only height for lines of one row.
+        let (wraps, over) = (wraps(place), place.is_none());
         let furigana = self.has_furigana();
         let (reading, english) = self.visual_lyric_extras();
         let size = fit.size;
@@ -8031,26 +8044,31 @@ impl Shell {
         // and stand in the middle of the room there is, the room the drawing
         // spares included. `from` is where they begin, counted from the edge
         // of their own room.
-        let (from, width) = if beside {
-            let on_one_row = |line: usize| {
-                let text = shape(line, None).iter().map(|row| f32::from(row.width())).fold(0., f32::max);
-                let ruby = self.lyric_ruby.get(line).and_then(Option::as_ref).filter(|_| furigana);
-                text + ruby.map_or(0., |pieces| ruby_spread(pieces, size))
-            };
+        let on_one_row = |line: usize| {
+            let text = shape(line, None).iter().map(|row| f32::from(row.width())).fold(0., f32::max);
+            let ruby = self.lyric_ruby.get(line).and_then(Option::as_ref).filter(|_| furigana);
+            text + ruby.map_or(0., |pieces| ruby_spread(pieces, size))
+        };
+        let (from, width) = if over {
+            lyric_block(f32::INFINITY, width, window.scale_factor())
+        } else if wraps {
             let longest = (0..lines.len()).map(on_one_row).fold(0., f32::max);
             let (from, block) = lyric_block(longest, width + spare, window.scale_factor());
             // On the right the spare room lies before their own.
-            (if layout.lyrics == LyricPlace::Right { from - spare } else { from }, block)
+            (if place == Some(LyricPlace::Right) { from - spare } else { from }, block)
         } else {
             (0., width)
         };
         let tall = |line: usize| {
             // Above or below the drawing every line is one row, and all stand level.
-            if !beside {
+            if !wraps {
                 return fit.line(1, furigana);
             }
             if lines[line].text.is_empty() {
                 return fit.line(1, false);
+            }
+            if over && centred::shrinks(on_one_row(line), width) < 1. {
+                return fit.line(1, has_ruby(line));
             }
             let rows: usize = shape(line, Some(px(width))).iter().map(|line| line.wrap_boundaries().len() + 1).sum();
             fit.line(rows.clamp(1, MOST), has_ruby(line))
@@ -8058,14 +8076,17 @@ impl Shell {
         // Above or below the drawing a line has one row: a long one is set
         // smaller rather than cut off.
         let size_of = |line: usize| {
-            if beside || lines[line].text.is_empty() {
+            if over {
+                return size * centred::shrinks(on_one_row(line), width);
+            }
+            if wraps || lines[line].text.is_empty() {
                 return size;
             }
             let long = shape(line, None).iter().map(|line| f32::from(line.width())).fold(0., f32::max);
             size * (width * 0.98 / long.max(1.)).clamp(0.5, 1.)
         };
         let rows = crate::visualizer::lyric_rows(self.visual_lyric_at?, layout.lines(), lines.len(), tall, under);
-        let aligned = move |d: Div| if beside { d.items_start() } else { d.items_center().text_center() };
+        let aligned = move |d: Div| if wraps && !over { d.items_start() } else { d.items_center().text_center() };
         Some(
             div()
                 .relative()
@@ -8089,6 +8110,8 @@ impl Shell {
                     };
                     let (top, tall) = (height / 2. + at.top, tall(at.line) + extra * at.sung);
                     let text = size_of(at.line);
+                    // Over the drawing the faint ones need to stand out more.
+                    let strength = if over { at.strength.powf(0.6) } else { at.strength };
                     // Too long for the room: it fades out towards the edge.
                     let inside = (top.min(height - top - tall) / (size * 1.2) + 1.).clamp(0., 1.);
                     aligned(v_flex())
@@ -8098,17 +8121,18 @@ impl Shell {
                         .top(px(top))
                         .h(px(tall))
                         .justify_center()
-                        .opacity(at.strength * if beside { inside } else { 1. })
+                        .opacity(strength * if wraps { inside } else { 1. })
                         .child(match ruby {
                             Some(pieces) => {
-                                line.overflow_hidden().child(ruby_line(pieces, text).when(beside, |d| d.flex_wrap()))
+                                let pieces = ruby_line(pieces, text).when(wraps, |d| d.flex_wrap());
+                                line.overflow_hidden().child(pieces.when(over, |d| d.justify_center()))
                             }
                             None => line
                                 // Keeps lines without kanji level with those that have them.
-                                .when(furigana && !beside, |d| d.pt(px(ruby_height(size))))
+                                .when(furigana && !wraps, |d| d.pt(px(ruby_height(size))))
                                 .text_size(px(text))
-                                .line_height(px(size * if furigana && !beside { 1.2 } else { 1.24 }))
-                                .map(|d| if beside { d.line_clamp(MOST) } else { d.truncate() })
+                                .line_height(px(size * if furigana && !wraps { 1.2 } else { 1.24 }))
+                                .map(|d| if wraps { d.line_clamp(MOST) } else { d.truncate() })
                                 .child(lines[at.line].text.clone()),
                         })
                         // Opens up under the line as it becomes the sung one.
@@ -8274,6 +8298,7 @@ impl Shell {
                 // A little way round, as it would be caught while turning.
                 turn: ring_turn(self.settings.visual_rotate, 0.4),
                 square: None,
+                fills: false,
                 p,
             };
             let radius = PICTURE.1 * 0.84 * drawing.cover_radius();
@@ -8341,12 +8366,6 @@ impl Shell {
         const PLACES: [(Across, &str); 3] =
             [(Across::Left, "Left"), (Across::Centre, "Centre"), (Across::Right, "Right")];
         const LINES: [(u8, &str); 5] = [(0, "Off"), (1, "1"), (3, "3"), (5, "5"), (7, "7")];
-        const AROUND: [(LyricPlace, &str); 4] = [
-            (LyricPlace::Left, "Left"),
-            (LyricPlace::Right, "Right"),
-            (LyricPlace::Above, "Above"),
-            (LyricPlace::Below, "Below"),
-        ];
         let settings = &self.settings;
         let (layout, style) = (settings.visual_layout, settings.visualizer);
         let ring = is_ring(style);
@@ -8420,19 +8439,7 @@ impl Shell {
                     )
                 })),
             ))
-            .child(named(
-                "Position",
-                choices(
-                    "visual-lyric-place",
-                    &AROUND,
-                    layout.lyrics,
-                    settings.visual_lyrics,
-                    cx.listener(|this, place: &LyricPlace, _, cx| {
-                        let place = *place;
-                        this.set_visual(|settings| settings.visual_layout.lyrics = place, cx)
-                    }),
-                ),
-            ))
+            .child(named("Position", self.visual_lyric_places(cx)))
             .child(v_flex().child(switch(
                 "visual-reading",
                 "Romanised reading",
@@ -8617,9 +8624,13 @@ impl Shell {
         let stage = f32::from(viewport.width) - if options { VISUAL_PANEL + VISUAL_PANEL_MARGIN } else { 0. };
         let middle =
             f32::from(viewport.height) - VISUAL_STRIP - if info.is_some() { self.visual_info_height() } else { 0. };
-        let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
+        let place = self.visual_lyric_place();
+        let over = place.is_none();
+        let beside = matches!(place, Some(LyricPlace::Left | LyricPlace::Right));
         // The room for lyrics, inside their margins.
-        let lyric_room = if beside {
+        let lyric_room = if over {
+            (stage - 96., (middle - 32.).max(72.))
+        } else if beside {
             ((stage * 0.44).clamp(280., 960.) - 48., middle - 64.)
         } else {
             (stage - 96., middle * 0.46)
@@ -8628,17 +8639,19 @@ impl Shell {
         // What the lyrics take of the stage when they have all of their room.
         // With none on screen it is what the last ones took: the room is kept
         // while the next song's are looked for.
-        let lyric_height = if beside {
-            lyric_room.1
-        } else {
-            let (furigana, under) = self.visual_lyrics_were;
-            let kept = fit.unwrap_or_else(|| LyricFit::new(layout.lines(), false, lyric_room, furigana, under));
-            kept.height(layout.lines()).max(72.)
-        };
+        let (furigana, under) = self.visual_lyrics_were;
+        let kept = fit.unwrap_or_else(|| LyricFit::new(layout.lines(), wraps(place), lyric_room, furigana, under));
+        let all_lines = kept.height(layout.lines());
+        let lyric_height = if beside || over { lyric_room.1 } else { all_lines.max(72.) };
         // The lyrics are only made further down, once it is known what room the
         // drawing spares them.
         let fit = fit.filter(|_| matches!(self.lyrics, Lyrics::Ready(_)));
-        let (taken_w, taken_h) = if beside { (lyric_room.0 + 48., 0.) } else { (0., lyric_height + 16.) };
+        let (taken_w, taken_h) = match place {
+            // Over the drawing they take nothing from it.
+            None => (0., 0.),
+            Some(_) if beside => (lyric_room.0 + 48., 0.),
+            Some(_) => (0., lyric_height + 16.),
+        };
         // The drawing has what the lyrics leave, and all of it when the song
         // has none: on its way from the one to the other as they come and go.
         let made = self.visual_lyric_room.share();
@@ -8661,6 +8674,7 @@ impl Shell {
             ink: self.visual_ink(style, p),
             turn: ring_turn(self.settings.visual_rotate, self.visual_turn),
             square: around.then_some(square),
+            fills: over,
             p,
         };
         let ring_left = room.ring_left + (room.square - square) / 2.;
@@ -8693,6 +8707,11 @@ impl Shell {
             |_, _, _| (),
             move |bounds, _, window, _| {
                 let bounds = match (square.get(), bounds.bottom_right()) {
+                    _ if over => {
+                        let window = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        let (left, top, wide, high) = centred::stage(window, style, share);
+                        Bounds::new(bounds.origin + point(px(left), px(top)), size(px(wide), px(high)))
+                    }
                     // The stage of one that goes on around the cover is as large
                     // as it takes to get to the window's edges on every side.
                     (square, far) if around => {
@@ -8713,10 +8732,25 @@ impl Shell {
         .inset_0();
         // A scene has the whole window, and what is written stands over it.
         // It is dimmer behind the lyrics, so that they can be read.
-        let over = shapes::is_scene(style) || around;
-        let (scene, picture) = match over || round {
+        let behind = shapes::is_scene(style) || around;
+        let (scene, picture) = match over || behind || round {
+            // Here it is covered in parts, by more where more is written. Made
+            // dimmer as a whole, lines drawn in pieces would show their joins.
+            true if over => {
+                let centre = f32::from(viewport.height) - VISUAL_STRIP - middle / 2.;
+                let high = all_lines.min(middle) / 2.;
+                let mark = if self.settings.visual_logo { 0.6 * (1. - controls) } else { 0. };
+                let written = centred::Written {
+                    style,
+                    info: f32::from(viewport.height) - VISUAL_STRIP - middle,
+                    lyrics: (centre - high, centre + high),
+                    made,
+                    foot: controls.max(mark),
+                };
+                (Some(div().absolute().inset_0().child(picture).child(written.paint(p))), None)
+            }
             true => {
-                let scene = div().absolute().inset_0().when(over, |scene| scene.opacity(1. - 0.45 * made));
+                let scene = div().absolute().inset_0().when(behind, |scene| scene.opacity(1. - 0.45 * made));
                 (Some(scene.child(picture)), None)
             }
             false => (None, Some(picture)),
@@ -8743,11 +8777,12 @@ impl Shell {
         // the later part of its way there.
         let lyrics = lyrics.map(|lyrics| {
             let held = div().absolute().opacity(((made - 0.4) / 0.6).clamp(0., 1.));
-            match layout.lyrics {
-                LyricPlace::Left => held.top_0().left_0().w(px(taken_w)).pl_12().pt_12().pb_4(),
-                LyricPlace::Right => held.top_0().right_0().w(px(taken_w)).pr_12().pt_12().pb_4(),
-                LyricPlace::Above => held.top_0().left_0().right_0().px_12().pt_4(),
-                LyricPlace::Below => held.bottom_0().left_0().right_0().px_12().pb_4(),
+            match place {
+                None => held.inset_0().px_12().py_4(),
+                Some(LyricPlace::Left) => held.top_0().left_0().w(px(taken_w)).pl_12().pt_12().pb_4(),
+                Some(LyricPlace::Right) => held.top_0().right_0().w(px(taken_w)).pr_12().pt_12().pb_4(),
+                Some(LyricPlace::Above) => held.top_0().left_0().right_0().px_12().pt_4(),
+                Some(LyricPlace::Below) => held.bottom_0().left_0().right_0().px_12().pb_4(),
             }
             .child(lyrics)
         });
@@ -8755,16 +8790,22 @@ impl Shell {
         let lyrics = div()
             .relative()
             .flex_none()
-            .map(|d| if beside { d.w(px(taken_w * made)) } else { d.w_full().h(px(taken_h * made)) })
+            .map(|d| match place {
+                None => d.size_full(),
+                Some(_) if beside => d.w(px(taken_w * made)),
+                Some(_) => d.w_full().h(px(taken_h * made)),
+            })
             .children(lyrics);
         // The lyrics come first on every side, to be drawn first: on its way
         // the drawing then passes over them, not under.
-        let body = div().flex().flex_1().min_h_0().overflow_hidden().child(lyrics).child(drawing).map(|d| {
-            match layout.lyrics {
-                LyricPlace::Left => d.flex_row(),
-                LyricPlace::Right => d.flex_row_reverse().justify_start(),
-                LyricPlace::Above => d.flex_col(),
-                LyricPlace::Below => d.flex_col_reverse().justify_start(),
+        let body = div().flex().flex_1().min_h_0().overflow_hidden().child(lyrics).map(|d| {
+            let d = if over { d } else { d.child(drawing) };
+            match place {
+                None => d,
+                Some(LyricPlace::Left) => d.flex_row(),
+                Some(LyricPlace::Right) => d.flex_row_reverse().justify_start(),
+                Some(LyricPlace::Above) => d.flex_col(),
+                Some(LyricPlace::Below) => d.flex_col_reverse().justify_start(),
             }
         });
         let panel = options.then(|| self.visual_options_panel(p, cx));
@@ -12125,6 +12166,8 @@ fn paint_visualizer(
     // How far the circular styles have turned, in radians.
     turn: f32,
     ink: &Ink,
+    // They stand on the window's own edge.
+    fills: bool,
     p: Palette,
     window: &mut Window,
 ) {
@@ -12140,7 +12183,9 @@ fn paint_visualizer(
                 let tall = (level * height).max(bar.min(6.));
                 let x = left + i as f32 * slot + (slot - bar) / 2.;
                 let rect = Bounds::new(at(x, top + height - tall), size(px(bar), px(tall)));
-                window.paint_quad(fill(rect, p.primary).corner_radii(px(bar / 2.)));
+                let (top, foot) = (px(bar / 2.), px(if fills { 0. } else { bar / 2. }));
+                let round = Corners { top_left: top, top_right: top, bottom_right: foot, bottom_left: foot };
+                window.paint_quad(fill(rect, p.primary).corner_radii(round));
             }
         }
         Visualizer::Line | Visualizer::Fill => {
@@ -12248,6 +12293,8 @@ struct Drawing {
     /// The side of the square around the cover, where that is not all the
     /// stage there is.
     square: Option<f32>,
+    /// It is to go from edge to edge, as the window's background.
+    fills: bool,
     p: Palette,
 }
 
@@ -12260,16 +12307,16 @@ impl Drawing {
     }
 
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let Self { style, levels, motion, ink, turn, square, p } = self;
+        let Self { style, levels, motion, ink, turn, square, fills, p } = self;
         let square = square.unwrap_or(f32::from(bounds.size.width.min(bounds.size.height)));
         let radius = square * self.cover_radius();
         match motion {
             Motion::Halo(past) => drawing::paint_halo(past, bounds, radius, *turn, ink, *p, window),
             Motion::Ridges { past, part, number } => {
-                drawing::paint_ridges(levels, (past, *part, *number), bounds, ink, *p, window)
+                drawing::paint_ridges(levels, (past, *part, *number), bounds, ink, *fills, *p, window)
             }
-            Motion::Beats(ages) => drawing::paint_dots(levels, ages, bounds, ink, *p, window),
-            Motion::Peaks(peaks) => drawing::paint_led(levels, peaks, bounds, ink, *p, window),
+            Motion::Beats(ages) => drawing::paint_dots(levels, ages, bounds, ink, *fills, *p, window),
+            Motion::Peaks(peaks) => drawing::paint_led(levels, peaks, bounds, ink, *fills, *p, window),
             Motion::Shapes(moment) => {
                 let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                 let stage = shapes::Stage { width, height, levels, moment, radius, rest: square * 0.3, turn: *turn };
@@ -12279,9 +12326,9 @@ impl Drawing {
                 }
             }
             Motion::None if matches!(style, Visualizer::AsciiBars | Visualizer::AsciiWave) => {
-                drawing::paint_ascii(*style, levels, bounds, p.primary, window)
+                drawing::paint_ascii(*style, levels, bounds, p.primary, *fills, window)
             }
-            Motion::None => paint_visualizer(*style, levels, bounds, radius, *turn, ink, *p, window),
+            Motion::None => paint_visualizer(*style, levels, bounds, radius, *turn, ink, *fills, *p, window),
         }
     }
 }
@@ -12453,8 +12500,17 @@ struct Choice {
     /// The pills share the track's width evenly, where it is given more
     /// than it needs.
     even: bool,
+    /// Less room beside each name, for more of them in a narrow place.
+    close: bool,
     on_pick: Rc<dyn Fn(&Vec<usize>, &mut Window, &mut App)>,
     style: StyleRefinement,
+}
+
+impl Choice {
+    fn close(mut self) -> Self {
+        self.close = true;
+        self
+    }
 }
 
 impl Styled for Choice {
@@ -12470,7 +12526,7 @@ impl RenderOnce for Choice {
             let pill = Button::new((self.id, n)).rounded(ButtonRounded::Size(px(18.))).h(px(36.)).disabled(!self.usable);
             let pill = match self.icons.get(n) {
                 Some(icon) => pill.w(px(44.)).icon(Icon::new(*icon)).tooltip(*label),
-                None => pill.px_3().label(*label),
+                None => pill.px(px(if self.close { 5. } else { 12. })).label(*label),
             };
             let pill = if self.chosen == Some(n) { pill.primary() } else { pill.ghost() };
             let on_pick = self.on_pick.clone();
@@ -12496,6 +12552,7 @@ fn segmented(
         chosen: Some(selected),
         usable: true,
         even: false,
+        close: false,
         on_pick: Rc::new(on_pick),
         style: StyleRefinement::default(),
     }
@@ -12532,6 +12589,7 @@ fn choices<T: Copy + PartialEq + 'static>(
         usable,
         // Of equal width where the track is given more room than it needs.
         even: true,
+        close: false,
         on_pick: Rc::new(move |picked: &Vec<usize>, window: &mut Window, cx: &mut App| {
             if let Some(value) = picked.first().and_then(|&n| values.get(n)) {
                 on_pick(value, window, cx);
