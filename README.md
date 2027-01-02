@@ -15,7 +15,7 @@ Its engine (sources, library, lyrics and sound) is in a repository of its own,
 
 ![Timed Japanese lyrics with furigana above, a romanised reading below and an English translation](docs/lyrics.png)
 
-The visualiser comes in twelve styles:
+The visualiser comes in 24 styles. Twelve of them:
 
 <table>
   <tr>
@@ -39,6 +39,10 @@ The visualiser comes in twelve styles:
     <td align="center" width="33%"><img src="docs/visualisers/ascii-line.jpg" alt="The ASCII line visualiser"><br>ASCII line</td>
   </tr>
 </table>
+
+And twelve more: Mirror, Burst, Strings, Matrix and Text wave; Aurora, Ribbons,
+Horizon, Skyline and Fireworks, which fill the whole window; and Warp and
+Orbits around the cover.
 
 Music and cover art in the screenshots are provided by
 [NoCopyrightSounds](https://ncs.io). The lyrics screenshot uses a made-up
@@ -129,7 +133,7 @@ is untested and there is no macOS build yet.
   starts (IPADIC, 10 MB, or SudachiDict, 131 MB). You can change or remove
   it in Settings. Search uses it too, to find kanji names typed in Latin
   letters. Without one, kana are still read and kanji are left as they are.
-- **Visualiser** in twelve styles, fullscreen or in the window, as strong, as
+- **Visualiser** in 24 styles, fullscreen or in the window, as strong, as
   smooth and as large as you like it.
 - **Colour** taken from the playing album's cover, or from a palette, with
   light, dark and true-black themes.

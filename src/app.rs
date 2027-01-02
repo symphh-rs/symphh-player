@@ -56,6 +56,7 @@ use crate::audio_info;
 use crate::backdrop::{self, Mood};
 use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
+use symphh_engine::shapes;
 use crate::covers::Covers;
 use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playback, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, StreamingFormat, ThemeChoice, STREAMING_BITRATES};
 use crate::library::{
@@ -1130,6 +1131,7 @@ pub struct Shell {
     ridge_trail: crate::visualizer::Trail,
     peaks: crate::visualizer::Peaks,
     beats: crate::visualizer::Beats,
+    show: shapes::Show,
     /// The picture behind the visualiser, the one it replaces while it fades
     /// in, and since when it does. `backdrop_key` is what it was made from.
     backdrop: Option<std::sync::Arc<RenderImage>>,
@@ -1276,6 +1278,8 @@ pub struct Shell {
     page_seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The same, for the seek bar in the bottom bar.
     bar_seek_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The square around the cover in the visualiser, when it was last drawn.
+    visual_square: Rc<Cell<Bounds<Pixels>>>,
     /// Position (0..1) under the pointer while a seek bar is being dragged.
     scrub: Option<f32>,
     /// How far the page is scrolled, and Home's row of albums. Kept here, not
@@ -1621,6 +1625,7 @@ impl Shell {
             ridge_trail: crate::visualizer::Trail::new(drawing::RIDGE_EVERY, drawing::RIDGES),
             peaks: Default::default(),
             beats: Default::default(),
+            show: Default::default(),
             backdrop: None,
             backdrop_before: None,
             backdrop_since: std::time::Instant::now(),
@@ -1698,6 +1703,7 @@ impl Shell {
             covers: cx.new(|_| Covers::new()),
             page_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             bar_seek_bounds: Rc::new(Cell::new(Bounds::default())),
+            visual_square: Rc::new(Cell::new(Bounds::default())),
             scrub: None,
             page_scroll: ScrollHandle::new(),
             recent_scroll: ScrollHandle::new(),
@@ -8132,8 +8138,9 @@ impl Shell {
 
     /// Go `steps` styles further in the menu's order.
     fn step_style(&mut self, steps: isize, cx: &mut Context<Self>) {
-        let at = STYLES.iter().position(|(style, _)| *style == self.settings.visualizer).unwrap_or(0) as isize;
-        let (style, _) = STYLES[(at + steps).rem_euclid(STYLES.len() as isize) as usize];
+        let all: Vec<Visualizer> = styles().map(|(style, _)| style).collect();
+        let at = all.iter().position(|style| *style == self.settings.visualizer).unwrap_or(0) as isize;
+        let style = all[(at + steps).rem_euclid(all.len() as isize) as usize];
         self.set_visual(|settings| settings.visualizer = style, cx);
         self.show_visual_controls(cx);
     }
@@ -8224,6 +8231,7 @@ impl Shell {
             },
             Visualizer::Dots => Motion::Beats(self.beats.ages().to_vec()),
             Visualizer::Led => Motion::Peaks(self.peaks.marks()),
+            _ if shapes::drawn(style).is_some() => Motion::Shapes(self.show.moment()),
             _ => Motion::None,
         }
     }
@@ -8241,7 +8249,7 @@ impl Shell {
 
     /// The menu of styles, each with a small picture of itself in the playing
     /// track's colours.
-    fn visual_style_menu(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn visual_style_menu(&self, high: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         const PICTURE: (f32, f32) = (148., 84.);
         let sample = drawing::sample_levels(0.);
         // The Wave style draws waveforms, not levels.
@@ -8256,8 +8264,8 @@ impl Shell {
                 })
             })
             .collect();
-        let cards = STYLES.iter().enumerate().map(|(n, (style, label))| {
-            let (style, picked) = (*style, *style == self.settings.visualizer);
+        let cards = styles().enumerate().map(|(n, (style, label))| {
+            let picked = style == self.settings.visualizer;
             let drawing = Drawing {
                 style,
                 levels: if style == Visualizer::Wave { waves.clone() } else { sample.clone() },
@@ -8265,6 +8273,7 @@ impl Shell {
                 ink: self.visual_ink(style, p),
                 // A little way round, as it would be caught while turning.
                 turn: ring_turn(self.settings.visual_rotate, 0.4),
+                square: None,
                 p,
             };
             let radius = PICTURE.1 * 0.84 * drawing.cover_radius();
@@ -8309,11 +8318,13 @@ impl Shell {
                             ))
                         })),
                 )
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(*label))
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
         });
         div()
             .id("visual-style-menu")
             .occlude()
+            .max_h(px((high - VISUAL_STRIP - 24.).max(220.)))
+            .overflow_y_scroll()
             .p_3()
             .rounded(px(24.))
             .bg(p.surface_container)
@@ -8637,19 +8648,21 @@ impl Shell {
         let alone = DrawingRoom::new((stage - 96., middle - 64.), self.visual_ring_alone);
         let room = alone.towards(with_lyrics, made);
         let (w, h) = (room.width, room.height);
+        let ring = is_ring(style);
+        let around = shapes::reaches_out(style);
+        // A ring fills a square, which can stand anywhere along the width, and
+        // the others all of the room. Drawn smaller they stay in the middle of it.
+        let share = self.own.visual_size as f32 / 100.;
+        let (square, high) = (room.square * share, h * share);
         let drawing = Drawing {
             style,
             levels,
             motion: self.visual_motion(style),
             ink: self.visual_ink(style, p),
             turn: ring_turn(self.settings.visual_rotate, self.visual_turn),
+            square: around.then_some(square),
             p,
         };
-        let ring = is_ring(style);
-        // A ring fills a square, which can stand anywhere along the width, and
-        // the others all of the room. Drawn smaller they stay in the middle of it.
-        let size = self.own.visual_size as f32 / 100.;
-        let (square, high) = (room.square * size, h * size);
         let ring_left = room.ring_left + (room.square - square) / 2.;
         let radius = square * drawing.cover_radius();
         // What is left of the width beside the ring, on the side the lyrics
@@ -8672,20 +8685,49 @@ impl Shell {
         } else {
             div().absolute().left_0().w_full().h(px(high)).top(px((h - high) / 2.))
         };
+        // Those of the engine's that are drawn around the cover may be seen
+        // beyond their square, where nothing may cut them off.
+        let round = shapes::is_round(style);
+        let square = self.visual_square.clone();
+        let picture = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let bounds = match (square.get(), bounds.bottom_right()) {
+                    // The stage of one that goes on around the cover is as large
+                    // as it takes to get to the window's edges on every side.
+                    (square, far) if around => {
+                        let middle = square.center();
+                        let (x, y) = (middle.x.max(far.x - middle.x), middle.y.max(far.y - middle.y));
+                        Bounds::new(middle - point(x, y), size(x * 2., y * 2.))
+                    }
+                    (square, _) if round => square,
+                    _ => bounds,
+                };
+                drawing.paint(bounds, window);
+                if moving {
+                    window.request_animation_frame();
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        // A scene has the whole window, and what is written stands over it.
+        // It is dimmer behind the lyrics, so that they can be read.
+        let over = shapes::is_scene(style) || around;
+        let (scene, picture) = match over || round {
+            true => {
+                let scene = div().absolute().inset_0().when(over, |scene| scene.opacity(1. - 0.45 * made));
+                (Some(scene.child(picture)), None)
+            }
+            false => (None, Some(picture)),
+        };
+        let square = self.visual_square.clone();
         let drawing = frame
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        drawing.paint(bounds, window);
-                        if moving {
-                            window.request_animation_frame();
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .children(picture)
+            // Where that is, for the next time the scene is painted.
+            .when(round, |d| {
+                d.child(canvas(move |bounds, _, _| square.set(bounds), |_, _, _, _| ()).absolute().inset_0())
+            })
             .when(ring, |d| {
                 // The album cover, round, in the middle of the ring.
                 let gap = if style == Visualizer::Halo { 0. } else { 20. };
@@ -8771,7 +8813,7 @@ impl Shell {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.close_visualizer(cx))),
             );
-        let name = STYLES.iter().find(|(s, _)| *s == style).map_or("", |(_, name)| name);
+        let name = self::styles().find(|(one, _)| *one == style).map_or("", |(_, name)| name);
         let picker = h_flex()
             .gap_1()
             .items_center()
@@ -8807,7 +8849,7 @@ impl Shell {
                 .bottom(px(VISUAL_STRIP))
                 .flex()
                 .justify_center()
-                .child(self.visual_style_menu(p, cx))
+                .child(self.visual_style_menu(f32::from(viewport.height), p, cx))
         });
 
         v_flex()
@@ -8820,6 +8862,7 @@ impl Shell {
             // A click anywhere brings the controls back.
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.show_visual_controls(cx)))
             .child(self.visual_backdrop(viewport))
+            .children(scene)
             .child(
                 h_flex()
                     .id("visual-stage")
@@ -11499,6 +11542,9 @@ impl Render for Shell {
                 Visualizer::Ridges => self.ridge_trail.step(&self.levels, seconds),
                 Visualizer::Led => self.peaks.step(&crate::visualizer::pairs(&self.levels), seconds),
                 Visualizer::Dots => self.beats.step(self.levels.iter().take(6).sum::<f32>() / 6., seconds),
+                style if shapes::drawn(style).is_some() => {
+                    self.show.step(&self.levels, self.analyzer.bass(), self.playing, seconds)
+                },
                 _ => {}
             }
             self.renew_backdrop(window, cx);
@@ -11995,15 +12041,21 @@ fn across(place: Across) -> f32 {
     }
 }
 
+/// The visualiser's styles and their names, in the order of the menu: those
+/// drawn here, and those that are shapes from the engine.
+fn styles() -> impl Iterator<Item = (Visualizer, &'static str)> {
+    STYLES.into_iter().chain(shapes::STYLES)
+}
+
 /// Whether a visualiser style is drawn around the cover.
 fn is_ring(style: Visualizer) -> bool {
-    matches!(style, Visualizer::Ring | Visualizer::RingBands | Visualizer::Halo)
+    matches!(style, Visualizer::Ring | Visualizer::RingBands | Visualizer::Halo) || shapes::is_round(style)
 }
 
 /// Whether a visualiser style can be drawn in flowing colours.
 fn has_flow(style: Visualizer) -> bool {
     use Visualizer::*;
-    matches!(style, Line | Ring | RingBands | Halo | Ridges | Dots | Led)
+    matches!(style, Line | Ring | RingBands | Halo | Ridges | Dots | Led) || shapes::drawn(style).is_some()
 }
 
 /// What the visualisers and the progress bar are drawn with.
@@ -12179,9 +12231,8 @@ fn paint_visualizer(
                 }
             }
         }
-        // Each has its own painter.
-        Visualizer::Halo | Visualizer::Ridges | Visualizer::Dots | Visualizer::Led => {}
-        Visualizer::AsciiBars | Visualizer::AsciiWave => {}
+        // Each of the others has its own painter.
+        _ => {}
     }
 }
 
@@ -12194,6 +12245,9 @@ struct Drawing {
     ink: Ink,
     /// How far the styles drawn around the cover have turned, in radians.
     turn: f32,
+    /// The side of the square around the cover, where that is not all the
+    /// stage there is.
+    square: Option<f32>,
     p: Palette,
 }
 
@@ -12206,8 +12260,9 @@ impl Drawing {
     }
 
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let Self { style, levels, motion, ink, turn, p } = self;
-        let radius = f32::from(bounds.size.width.min(bounds.size.height)) * self.cover_radius();
+        let Self { style, levels, motion, ink, turn, square, p } = self;
+        let square = square.unwrap_or(f32::from(bounds.size.width.min(bounds.size.height)));
+        let radius = square * self.cover_radius();
         match motion {
             Motion::Halo(past) => drawing::paint_halo(past, bounds, radius, *turn, ink, *p, window),
             Motion::Ridges { past, part, number } => {
@@ -12215,6 +12270,14 @@ impl Drawing {
             }
             Motion::Beats(ages) => drawing::paint_dots(levels, ages, bounds, ink, *p, window),
             Motion::Peaks(peaks) => drawing::paint_led(levels, peaks, bounds, ink, *p, window),
+            Motion::Shapes(moment) => {
+                let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let stage = shapes::Stage { width, height, levels, moment, radius, rest: square * 0.3, turn: *turn };
+                // There is nothing to see of it on a stage without room.
+                if let Some(shapes) = shapes::drawn(*style).filter(|_| width >= 1. && height >= 1.) {
+                    crate::painter::paint_shapes(&shapes(&stage), bounds, !is_ring(*style), ink, *p, window);
+                }
+            }
             Motion::None if matches!(style, Visualizer::AsciiBars | Visualizer::AsciiWave) => {
                 drawing::paint_ascii(*style, levels, bounds, p.primary, window)
             }

@@ -16,6 +16,7 @@ mod now_playing;
 mod order;
 mod outputs;
 mod own;
+mod painter;
 mod scroll;
 mod settings_search;
 mod sorting;

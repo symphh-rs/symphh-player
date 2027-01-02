@@ -1,6 +1,6 @@
 [package]
 name = "symphh"
-version = "0.0.23-beta"
+version = "0.0.24-beta"
 edition = "2024"
 description = "A Material-style music player for local folders, Navidrome/Subsonic and Jellyfin"
 license = "GPL-3.0-only"
@@ -24,7 +24,7 @@ sha2 = "0.11.3"
 # The engine: the sources, the library, lyrics and the sound, with no window.
 # It has its own repository, which the phone app builds on too. `rev` here and
 # under [patch.crates-io] name the same commit: change them together.
-symphh-engine = { git = "https://github.com/symphh-rs/symphh-engine", rev = "7c358d51e98879758a97ef34985fbee3d55111d0" }
+symphh-engine = { git = "https://github.com/symphh-rs/symphh-engine", rev = "62fc9eb33fa994d48a8c010ed74817986e0234db" }
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 ureq = "3.6.0"
 
@@ -72,11 +72,11 @@ gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 # engine's repository, and a patch counts only in the package being built, so
 # it is named here too, though the engine names it. Without it surround AAC is
 # refused.
-symphonia-codec-aac = { git = "https://github.com/symphh-rs/symphh-engine", rev = "7c358d51e98879758a97ef34985fbee3d55111d0" }
+symphonia-codec-aac = { git = "https://github.com/symphh-rs/symphh-engine", rev = "62fc9eb33fa994d48a8c010ed74817986e0234db" }
 # Symphonia's own crate, which holds its list of decoders, with one change:
 # Opus is on the list. rodio reads that list and no other. Kept in the engine's
 # repository and named here for the same reason: without it Opus is not played.
-symphonia = { git = "https://github.com/symphh-rs/symphh-engine", rev = "7c358d51e98879758a97ef34985fbee3d55111d0" }
+symphonia = { git = "https://github.com/symphh-rs/symphh-engine", rev = "62fc9eb33fa994d48a8c010ed74817986e0234db" }
 
 # Unoptimised, playing at another speed costs more time than the sound lasts.
 [profile.dev.package.timestretch]
